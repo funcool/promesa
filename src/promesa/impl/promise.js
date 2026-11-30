@@ -392,7 +392,12 @@ goog.scope(function() {
     p[STATE] = state;
     p[VALUE] = value;
 
-    return processNextTick(p);
+    // Schedule only handlers registered before settlement in this batch.
+    if (p[QUEUE].length) {
+      const batch = {[STATE]: state, [VALUE]: value, [QUEUE]: p[QUEUE]};
+      p[QUEUE] = [];
+      process(batch);
+    }
   }
 
   self.PromiseImpl = PromiseImpl;
