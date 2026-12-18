@@ -198,7 +198,12 @@
                          (t/is (instance? js/TypeError c))
                          (t/is (= "expected thenable" (ex-message c)))
                          (t/is (nil? v))
-                         (done)))))))
+                         (done)))
+         ;; Do not return the rejected promise from the test fn: the
+         ;; runner adopts returned promises, and this intentional
+         ;; rejection would surface as an unhandled rejection and crash
+         ;; the whole-suite run (it passes in isolation only by timing).
+         nil))))
 
 
 (t/deftest promise-multiple-wrapping-and-mcat
@@ -345,7 +350,8 @@
                          (t/is (instance? js/Error c))
                          (t/is (p/rejected? p1))
                          (t/is (= "foobar" (ex-message c)))
-                         (done)))))))
+                         (done)))
+         nil))))
 
 (t/deftest promise-from-async-factory
   (let [p1 (p/create (fn [resolve _]
@@ -592,7 +598,8 @@
          (p/finally p1 (fn [v c]
                          (t/is (nil? v))
                          (t/is (instance? p/TimeoutException c))
-                         (done)))))))
+                         (done)))
+         nil))))
 
 
 (t/deftest chain-with-chain
