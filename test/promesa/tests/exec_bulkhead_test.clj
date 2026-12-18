@@ -246,3 +246,10 @@
       (finally
         (.release ^java.util.concurrent.Semaphore semaphore)))
     (t/is (= 42 (px/invoke instance (constantly 42) 2000)))))
+
+(t/deftest bulkhead-predicate
+  (t/is (true? (pbh/bulkhead? (pbh/create {:type :executor}))))
+  (t/is (true? (pbh/bulkhead? (pbh/create {:type :semaphore}))))
+  (t/is (false? (pbh/bulkhead? nil)))
+  (t/is (false? (pbh/bulkhead? {})))
+  (t/is (false? (pbh/bulkhead? (px/cached-executor)))))

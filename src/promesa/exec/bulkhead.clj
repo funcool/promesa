@@ -369,9 +369,11 @@
   (cp/datafy instance))
 
 (defn bulkhead?
-  "Check if the provided object is instance of Bulkhead type."
+  "Check if the provided object is a bulkhead (Bulkhead or
+  SemaphoreBulkhead) instance."
   [o]
-  (satisfies? Bulkhead o))
+  (or (instance? Bulkhead o)
+      (instance? SemaphoreBulkhead o)))
 
 (defn invoke!
   {:deprecated "12.0.0"
