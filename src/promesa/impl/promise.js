@@ -15,6 +15,7 @@ goog.scope(function() {
   const QUEUE = Symbol("queue");
   const STATE = Symbol("state");
   const VALUE = Symbol("value");
+  const REJECTION_HANDLED = Symbol("rejection-handled");
 
   const RESOLVE_TYPE_FLATTEN = Symbol("resolve-type/flatten");
   const RESOLVE_TYPE_BIND = Symbol("resolve-type/bind");
@@ -35,6 +36,7 @@ goog.scope(function() {
       this[QUEUE] = [];
       this[STATE] = PENDING;
       this[VALUE] = undefined;
+      this[REJECTION_HANDLED] = false;
 
       if (val !== undefined) {
         transition(this, RESOLVED, val);
@@ -50,6 +52,7 @@ goog.scope(function() {
     }
 
     then (resolve, reject) {
+      if (reject) { this[REJECTION_HANDLED] = true; }
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({
@@ -93,6 +96,7 @@ goog.scope(function() {
     }
 
     fmap (resolve, reject) {
+      if (reject) { this[REJECTION_HANDLED] = true; }
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({
@@ -117,6 +121,7 @@ goog.scope(function() {
     }
 
     fbind (resolve, reject) {
+      if (reject) { this[REJECTION_HANDLED] = true; }
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({
@@ -141,6 +146,7 @@ goog.scope(function() {
     }
 
     handle (fn, resolveType) {
+      this[REJECTION_HANDLED] = true;
       resolveType = resolveType ?? RESOLVE_TYPE_MAP;
 
       this[QUEUE].push({
@@ -414,6 +420,21 @@ goog.scope(function() {
       p[QUEUE] = [];
       process(batch);
     }
+
+    if (state === REJECTED) {
+      nextTick(checkUnhandledRejection, p);
+    }
+  }
+
+  function checkUnhandledRejection(p) {
+    if (!p[REJECTION_HANDLED] &&
+        typeof self.unhandledRejectionHandler === "function") {
+      try {
+        self.unhandledRejectionHandler(p[VALUE], p);
+      } catch (e) {
+        // A throwing handler must not abort the microtask queue.
+      }
+    }
   }
 
   self.PromiseImpl = PromiseImpl;
@@ -439,10 +460,13 @@ goog.scope(function() {
     }
   };
 
+  self.unhandledRejectionHandler = null;
+
   self.rejected = function rejected (reason) {
     const p = new PromiseImpl();
     p[STATE] = REJECTED;
     p[VALUE] = reason;
+    nextTick(checkUnhandledRejection, p);
 
     // console.log("++ [rejected]", "uid:", goog.getUid(p), "value:", fmtValue(reason));
 

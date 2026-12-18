@@ -1,5 +1,13 @@
 # Changelog #
 
+## Version 12.2.0
+
+- Add `promesa.util/set-unhandled-rejection-handler!` to observe promise
+  rejections that never get a rejection handler attached (ClojureScript
+  only; on the JVM the handler is stored but not invoked)
+  ([#108](https://github.com/funcool/promesa/issues/108))
+
+
 ## Version 12.1.0
 
 - `promesa.exec/invoke` on executor contexts now interrupts the running task

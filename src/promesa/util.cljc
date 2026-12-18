@@ -259,3 +259,27 @@
                        (pt/-close target#)))))))
           `(do ~@body)
           (reverse (partition 2 bindings))))
+
+(defonce ^:private unhandled-rejection-handler-atom
+  (atom nil))
+
+(defn set-unhandled-rejection-handler!
+  "Sets (or resets, with `nil`) a global handler invoked with
+  `(cause promise)` when a promise rejects and no rejection handler was
+  attached to it by the time its callbacks drain. Returns the previous
+  handler.
+
+  ClojureScript only: on the JVM there is no equivalent mechanism
+  (`CompletableFuture` captures exceptions into the future itself
+  instead of letting them escape to any thread or event), so there
+  the handler is stored but never invoked."
+  [handler]
+  (let [previous @unhandled-rejection-handler-atom]
+    (reset! unhandled-rejection-handler-atom handler)
+    #?(:cljs (js* "goog.getObjectByName('promesa.impl.promise').unhandledRejectionHandler = ~{}" handler))
+    previous))
+
+(defn unhandled-rejection-handler
+  "Returns the current unhandled rejection handler, if any."
+  []
+  @unhandled-rejection-handler-atom)

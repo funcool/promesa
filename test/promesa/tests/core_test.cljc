@@ -920,6 +920,33 @@
                                         (done))
                                       10)))))))
 
+(t/deftest unhandled-rejection-handler-api-test
+  (let [handler (fn [_ _])]
+    (t/is (nil? (pu/set-unhandled-rejection-handler! handler)))
+    (t/is (identical? handler (pu/unhandled-rejection-handler)))
+    (t/is (identical? handler (pu/set-unhandled-rejection-handler! nil)))
+    (t/is (nil? (pu/unhandled-rejection-handler)))))
+
+#?(:cljs
+   (t/deftest unhandled-rejection-is-reported-test
+     ;; https://github.com/funcool/promesa/issues/108
+     (let [reports   (atom [])
+           _         (pu/set-unhandled-rejection-handler!
+                      (fn [cause _] (swap! reports conj cause)))
+           unhandled (p/deferred)
+           handled   (p/deferred)]
+       (p/reject handled (ex-info "handled" {}))
+       (p/catch handled (constantly nil))
+       (p/reject unhandled (ex-info "boom" {}))
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (t/is (= 1 (count @reports)))
+            (t/is (= "boom" (ex-message (first @reports))))
+            (pu/set-unhandled-rejection-handler! nil)
+            (done))
+          20)))))
+
 #?(:cljs
    (t/deftest native-promise-coerce
      (let [p1 (js/Promise. (fn [resolve reject]

@@ -386,6 +386,28 @@ The function **must** return a promise instance,
 ;; => "hello"
 ```
 
+### Unhandled rejections (ClojureScript only)
+
+You can register a global handler for promise rejections that nobody
+handled (no `catch` or other rejection handler attached to the promise)
+with `promesa.util/set-unhandled-rejection-handler!`:
+
+```clojure
+(require '[promesa.util :as pu])
+
+(pu/set-unhandled-rejection-handler!
+  (fn [cause promise]
+    (prn "unhandled rejection:" cause)))
+```
+
+The handler receives the rejection cause and the rejected promise
+instance. Pass `nil` to remove it. This reporting is **ClojureScript
+only**: on the JVM `CompletableFuture` has no equivalent event (its
+exceptions are captured in the future instead of escaping to any
+thread), so there the handler is stored but never invoked. If no
+handler is registered, unhandled rejections are silently ignored, same
+as before.
+
 
 ## Composition
 

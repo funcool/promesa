@@ -5,7 +5,7 @@
 ## Commands
 
 - JVM tests (documented, partial — see Gotchas): `clojure -M:dev -m promesa.tests.main`
-- All JVM tests (verified, 100 tests): `clojure -M:dev -e "(require 'promesa.tests.core-test 'promesa.tests.exec-test 'promesa.tests.exec-bulkhead-test 'promesa.tests.exec-csp-test 'promesa.tests.exec-csp-buffers-test) (let [{:keys [fail error]} (clojure.test/run-all-tests #\"^promesa.tests.*\")] (System/exit (if (pos? (+ fail error)) 1 0)))"`
+- All JVM tests (verified, 101 tests): `clojure -M:dev -e "(require 'promesa.tests.core-test 'promesa.tests.exec-test 'promesa.tests.exec-bulkhead-test 'promesa.tests.exec-csp-test 'promesa.tests.exec-csp-buffers-test) (let [{:keys [fail error]} (clojure.test/run-all-tests #\"^promesa.tests.*\")] (System/exit (if (pos? (+ fail error)) 1 0)))"`
 - Single JVM test (no alias exists): `clojure -M:dev -e "(require 'promesa.tests.core-test) (clojure.test/test-vars [(resolve 'promesa.tests.core-test/predicates)])"` — replace namespace/var with the target `deftest`.
 - ClojureScript tests: `corepack enable && corepack install && yarn install && yarn test` (= shadow-cljs compile `:test` build to `target/tests.js`, then `node target/tests.js`); pieces are `yarn run test:build`, `yarn run test:run`, and `yarn run test:watch`.
 - Babashka tests: `bb test:bb` (only `core-test` + `exec-csp-test`, see `.bb/test_runner.clj`).
