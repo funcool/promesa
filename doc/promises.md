@@ -250,7 +250,10 @@ rejected or resolved:
 ```
 
 The return value of the function will be ignored and new promise
-instance will be returned mirroring the original one.
+instance will be returned mirroring the original one. If the function
+throws, the returned promise rejects with that exception when the
+original resolved; when the original rejected, the returned promise
+keeps the original exception.
 
 
 ### `fmap`

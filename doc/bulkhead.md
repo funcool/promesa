@@ -10,7 +10,9 @@ This [SO answer][0] explains the concept very well.
 There are two different implementations: `:sync` and `:async`.
 
 - `:async` (or `:executor`) - runs the task in an executor.
-- `:sync` (or `:semaphore`) - runs the task in the current thread.
+- `:sync` (or `:semaphore`) - runs the task in the current thread
+  for `submit`/`execute`; `invoke` runs it on the resolved executor
+  as a `FutureTask`.
 
 Independently of the implementation, the bulkhead works in this whay:
 
@@ -46,10 +48,12 @@ the task in the current thread, blocking the call on the submit).
 Additionally to the executor interface, it also implemens the new
 `IInvokable` protocol, so you can execute a synchronous call
 (independently of the final bulkhead implementation) thanks to the
-`px/invoke` helper. Internally, on async bulkhead is just a
-combination of `px/submit` with `px/join`, but on the `sync` bulkhead
-implementation it does not uses the CompletableFuture machinary and
-just executes the function almost with no indirections.
+`px/invoke` helper. On both implementations `invoke` runs the task
+as a `FutureTask` on the resolved executor and waits for it: the
+invoke duration bounds execution (interrupting the task on timeout),
+and task failures surface as `ExecutionException`. On the `sync`
+bulkhead the permit gate is acquired inside the worker, so the
+configured `:timeout` still bounds semaphore acquisition there.
 
 NOTE: The `:sync` bulkhead works fine with JVM virtual threads.
 
@@ -59,8 +63,8 @@ NOTE: The `:sync` bulkhead works fine with JVM virtual threads.
 The `create` function accept the following parameters and its defaults:
 
 - `:type`: can be `:sync` or `:async`
-- `:executor`: only when async type is used, allows provide custome
-  executor, if not provided the default one is used
+- `:executor`: executor used to run tasks (async type) and to run
+  `invoke` (sync type); if not provided the default one is used
 - `:permits`: the max permits (concurrent jobs) allowed (defaults to 1)
 - `:queue`: the max queued jobs allowed (defaults to
   Integer/MAX_VALUE), when maximum queue is reached, the task

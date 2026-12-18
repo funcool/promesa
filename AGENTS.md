@@ -4,8 +4,8 @@
 
 ## Commands
 
-- JVM tests (documented, partial — see Gotchas): `clojure -M:dev -m promesa.tests.main`
-- All JVM tests (verified, 101 tests): `clojure -M:dev -e "(require 'promesa.tests.core-test 'promesa.tests.exec-test 'promesa.tests.exec-bulkhead-test 'promesa.tests.exec-csp-test 'promesa.tests.exec-csp-buffers-test) (let [{:keys [fail error]} (clojure.test/run-all-tests #\"^promesa.tests.*\")] (System/exit (if (pos? (+ fail error)) 1 0)))"`
+- JVM tests (documented; runs all suites): `clojure -M:dev -m promesa.tests.main`
+- All JVM tests (verified): `clojure -M:dev -e "(require 'promesa.tests.core-test 'promesa.tests.exec-test 'promesa.tests.exec-bulkhead-test 'promesa.tests.exec-csp-test 'promesa.tests.exec-csp-buffers-test) (let [{:keys [fail error]} (clojure.test/run-all-tests #\"^promesa.tests.*\")] (System/exit (if (pos? (+ fail error)) 1 0)))"`
 - Single JVM test (no alias exists): `clojure -M:dev -e "(require 'promesa.tests.core-test) (clojure.test/test-vars [(resolve 'promesa.tests.core-test/predicates)])"` — replace namespace/var with the target `deftest`.
 - ClojureScript tests: `corepack enable && corepack install && yarn install && yarn test` (= shadow-cljs compile `:test` build to `target/tests.js`, then `node target/tests.js`); pieces are `yarn run test:build`, `yarn run test:run`, and `yarn run test:watch`.
 - Babashka tests: `bb test:bb` (only `core-test` + `exec-csp-test`, see `.bb/test_runner.clj`).
@@ -26,8 +26,8 @@
 
 ## Gotchas (verified locally, 2026-12-18)
 
-- `promesa.tests.main` only requires `core-test`, so the documented JVM command silently skips the exec/bulkhead/CSP suites (54 tests) — use the “All JVM tests” command above when a change touches `promesa.exec*`.
-- CLJS tests run whole-suite via shadow node-test (`yarn test`, 91 tests); individual vars also runnable with `node target/tests.js --test=promesa.tests.core-test/<var>`. Test functions must not return rejected promises as their value (e.g. ending a `t/async` body with `(p/finally rejected-p ...)`): the runner adopts returned promises, and the leak surfaces as an unhandled rejection that kills the whole run while passing in isolation — end such bodies with `nil` (see `throw-on-fmap-and-catch-with-merr-2`).
+- `promesa.tests.main` requires every test namespace for the platform and exits non-zero when failures or errors are positive; its CLJS branch lists core/exec-csp/exec-csp-buffers/promise-scheduling (the shadow node-test build discovers `*-test` namespaces independently).
+- CLJS tests run whole-suite via shadow node-test (`yarn test`); individual vars also runnable with `node target/tests.js --test=promesa.tests.core-test/<var>`. Test functions must not return rejected promises as their value (e.g. ending a `t/async` body with `(p/finally rejected-p ...)`): the runner adopts returned promises, and the leak surfaces as an unhandled rejection that kills the whole run while passing in isolation — end such bodies with `nil` (see `throw-on-fmap-and-catch-with-merr-2`).
 - The `:dev` alias in `deps.edn` pins several deps as `RELEASE` (shadow-cljs, rebel-readline, tools.namespace), so resolution is non-reproducible; on this machine (Java 27) fresh `RELEASE` metadata resolution crashed tools.deps, and pinning concrete versions via `-Sdeps` worked around it. CI (`.github/workflows/test.yml`, the source of truth for the three suites) runs JVM on Java 11/21/25 and CLJS on Java 25 + Node 24.
 - Base `deps.edn` has only `:paths ["src"]` (zero runtime deps); all test/dev deps and the `test`/`dev` paths live in the `:dev` alias, so tests need `-M:dev`.
 - JVM namespaces set `*warn-on-reflection*` to true — keep new JVM code reflection-free/type-hinted.

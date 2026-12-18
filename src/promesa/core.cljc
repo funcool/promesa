@@ -255,7 +255,9 @@
 
 (defn finally
   "Like `handle` but ignores the return value. Returns a promise that
-  will mirror the original one."
+  will mirror the original one. If the callback throws, the returned
+  promise rejects with the callback exception when the original
+  resolved, and with the original exception when it rejected."
   ([p f]
    (c/-> (pt/-promise p)
          (pt/-fnly f)))
