@@ -15,10 +15,6 @@
   file (published Maven version is `<VERSION>-<git rev count>`), and
   `scripts/release.sh` automates tagging, Clojars publishing and the
   README install snippet
-
-
-## Version 12.0.2
-
 - Fix ClojureScript promise task draining: a throwing callback no longer
   corrupts sibling callbacks queued on the same promise, and plain-value
   recovery in `catch` over rejected promises now resolves downstream
