@@ -35,14 +35,18 @@
   thrown cause instead of resolving it or swallowing it
 - Fix the global unhandled-rejection handler reporting chains that are
   handled downstream: attaching any reaction now transfers the
-  responsibility to the derived promise, which reports exactly once
+  responsibility to the derived promise, which reports exactly once;
+  `promesa.core/all` likewise attaches element reactions eagerly, so
+  handled `all` results no longer report
 - Fix `wrap-bindings` on the JVM observing later same-thread bindings
   instead of the captured frame; the captured frame is now always
   installed (and the previous frame restored afterwards)
-- Fix `promesa.core/create` with an executor hanging forever when the
-  factory throws an `Error`, and `promesa.core/loop` hanging forever
-  when initial bindings throw or `recur` is given the wrong number of
-  values; both now reject the returned promise
+- Fix `promesa.core/create` hanging forever when the factory throws an
+  `Error` or the submission itself fails (for example a shut-down
+  executor), and `promesa.core/loop` hanging forever when initial
+  bindings throw or `recur` is given the wrong number of values; both
+  now reject the returned promise, including falsy throws on
+  ClojureScript
 - Fix `async-doseq` calling iterator `return()` on success and not
   awaiting asynchronous cleanup on abrupt completion; cleanup failures
   no longer mask the original body error
@@ -58,22 +62,15 @@
 - Fix the async bulkhead permanently losing a permit (starving all
   later tasks) when the underlying executor rejected a queued task:
   the affected `submit` promise now rejects with the executor
-  rejection and the permit is released exactly once
+  rejection and the permit is released exactly once; cancelled queued
+  `submit`/`run` tasks no longer execute their bodies when a permit
+  frees
 - Fix `promesa.exec.bulkhead/bulkhead?` throwing NPE for every input;
   it now recognises both bulkhead types created by
   `promesa.exec.bulkhead/create`
 - Fix ClojureScript thenable assimilation hanging or throwing
   synchronously when the `then` getter or call throws, and a throwing
   completion aborting sibling callbacks queued on the same promise
-- Fix `promesa.core/create` with an executor hanging when the
-  submission itself fails (for example a shut-down executor), and
-  `promesa.core/loop` misreading falsy throws on ClojureScript as
-  successes instead of rejecting
-- Fix ClojureScript `promesa.core/all` still reporting handled
-  results as unhandled rejections by attaching element reactions
-  eagerly like `Promise.all`
-- Fix cancelled queued async-bulkhead `submit`/`run` tasks still
-  executing their bodies when a permit frees
 - Tooling: `promesa.tests.main` now runs every test namespace for the
   platform and exits non-zero on errors as well as failures
 
