@@ -220,7 +220,11 @@
      "Put a value and wait for the outcome, capturing the raw
      rejection object through a native handle callback before any
      .get translation can strip a layer from it. A synchronous throw
-     from the put call itself is likewise preserved as-is."
+     from the put call itself is likewise preserved as-is, and an
+     interruption of the wait itself (for example an
+     InterruptedException from the latch) is also returned as an
+     {:error cause} outcome so callers close the destination
+     through their usual error path instead of escaping."
      [port val]
      (let [stage (try {:promise (put port val)}
                       (catch Throwable cause {:error cause}))]
@@ -234,8 +238,11 @@
                         (vreset! result (if ex {:error ex} {:result v}))
                         (.countDown latch)
                         nil)))
-           (.await latch)
-           @result)))))
+           (try
+             (.await latch)
+             @result
+             (catch Throwable cause
+               {:error cause})))))))
 
 (defn- alts*-internal
   [ports {:keys [priority]} failure]

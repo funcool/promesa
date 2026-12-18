@@ -650,6 +650,79 @@
        (t/is (identical? b (:port @failure)))
        (t/is (identical? cause-b (:cause @failure))))))
 
+#?(:clj
+   (t/deftest onto-chan-put-interrupted-close-or-not
+     (doseq [close? [true false]]
+       (let [started      (java.util.concurrent.CountDownLatch. 1)
+             closed-latch (java.util.concurrent.CountDownLatch. 1)
+             closed-cause (atom nil)
+             closed-flag  (atom false)
+             put-thread   (atom nil)
+             port         (reify
+                            pt/IWriteChannel
+                            (-put [_ _val _handler]
+                              (reset! put-thread (Thread/currentThread))
+                              (.countDown started)
+                              nil)
+                            pt/ICloseable
+                            (-closed? [_] @closed-flag)
+                            (-close [_]
+                              (reset! closed-flag true)
+                              (.countDown closed-latch))
+                            (-close [_ cause]
+                              (reset! closed-flag true)
+                              (reset! closed-cause cause)
+                              (.countDown closed-latch)))
+             rs           (sp/onto-chan port [:x] close?)]
+         (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+         (.interrupt ^Thread @put-thread)
+         (let [v (p/await rs 2000 ::timeout)]
+           (t/is (instance? InterruptedException (innermost-cause v))))
+         (if close?
+           (do (t/is (.await closed-latch 2 java.util.concurrent.TimeUnit/SECONDS))
+               (t/is (instance? InterruptedException @closed-cause))
+               (t/is (identical? @closed-cause
+                                 (innermost-cause (p/await rs 2000 ::timeout)))))
+           (t/is (false? @closed-flag)))))))
+
+#?(:clj
+   (t/deftest pipe-put-interrupted-closes-destination
+     (doseq [close? [true false]]
+       (let [started      (java.util.concurrent.CountDownLatch. 1)
+             closed-latch (java.util.concurrent.CountDownLatch. 1)
+             closed-cause (atom nil)
+             closed-flag  (atom false)
+             put-thread   (atom nil)
+             dest         (reify
+                            pt/IWriteChannel
+                            (-put [_ _val _handler]
+                              (reset! put-thread (Thread/currentThread))
+                              (.countDown started)
+                              nil)
+                            pt/ICloseable
+                            (-closed? [_] @closed-flag)
+                            (-close [_]
+                              (reset! closed-flag true)
+                              (.countDown closed-latch))
+                            (-close [_ cause]
+                              (reset! closed-flag true)
+                              (reset! closed-cause cause)
+                              (.countDown closed-latch)))
+             src          (sp/chan :buf 2)]
+         (sp/pipe src dest close?)
+         (sp/offer src :a)
+         (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+         (.interrupt ^Thread @put-thread)
+         (if close?
+           (do (t/is (.await closed-latch 2 java.util.concurrent.TimeUnit/SECONDS))
+               (t/is (instance? InterruptedException @closed-cause)))
+           (do (loop [n 0]
+                 (when (and (< n 200) (.isAlive ^Thread @put-thread))
+                   (px/sleep 10)
+                   (recur (inc n))))
+               (t/is (false? (.isAlive ^Thread @put-thread)))
+               (t/is (false? @closed-flag))))))))
+
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]
     #?(:clj

@@ -394,6 +394,61 @@
         (.countDown release)
         (.shutdown pool)))))
 
+(t/deftest bulkhead-last-drainer-rechecks-queue-after-empty-poll
+  ;; Regression for the lost wake-up: the last drainer acquires the
+  ;; only permit, polls an empty queue and pauses before releasing
+  ;; it. Work enqueued in that window gets a dispatcher that cannot
+  ;; acquire and exits. Once the drainer releases the permit it must
+  ;; re-check the queue and dispatch that work itself, with no
+  ;; further submission needed.
+  (let [pool           (px/cached-executor)
+        dispatchers-done (java.util.concurrent.CountDownLatch. 2)
+        executor       (reify java.util.concurrent.Executor
+                         (execute [_ r]
+                           (.execute ^java.util.concurrent.ExecutorService pool
+                                     ^Runnable (reify Runnable
+                                                 (run [_]
+                                                   (try (.run ^Runnable r)
+                                                        (finally
+                                                          (when (= "promesa.exec.bulkhead.Bulkhead"
+                                                                   (.getName (class r)))
+                                                            (.countDown dispatchers-done)))))))))
+        base           (pbh/create {:permits 1 :queue 10 :type :executor :executor executor})
+        blocked-once   (atom false)
+        at-release     (java.util.concurrent.CountDownLatch. 1)
+        continue-release (java.util.concurrent.CountDownLatch. 1)
+        ;; drain-loop releases through the no-arg release after an
+        ;; empty poll; Task/run uses release(int). Block only the
+        ;; first no-arg release so the drainer pauses with the permit
+        ;; still held, exactly in the lost-wake-up window.
+        semaphore      (proxy [java.util.concurrent.Semaphore] [(int 1)]
+                         (release
+                           ([] (when (compare-and-set! blocked-once false true)
+                                 (.countDown at-release)
+                                 (.await continue-release 5 java.util.concurrent.TimeUnit/SECONDS))
+                               (proxy-super release))
+                           ([n] (proxy-super release (int n)))))
+        instance       (assoc base :semaphore semaphore)]
+    (try
+      (let [res-a (px/submit instance (constantly :a))]
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (t/is (.await at-release 2 java.util.concurrent.TimeUnit/SECONDS))
+        (let [res-b (px/submit instance (constantly :b))]
+          (t/is (= 1 (:queue (pbh/get-stats instance))))
+          ;; The dispatcher for :b ran and exited without acquiring.
+          (t/is (.await dispatchers-done 2 java.util.concurrent.TimeUnit/SECONDS))
+          (.countDown continue-release)
+          (t/is (= :b (deref res-b 2000 ::timeout)))
+          (loop [n 0]
+            (when (and (< n 200) (not= 1 (:permits (pbh/get-stats instance))))
+              (px/sleep 10)
+              (recur (inc n))))
+          (t/is (= 1 (:permits (pbh/get-stats instance))))
+          (t/is (= 0 (:queue (pbh/get-stats instance))))))
+      (finally
+        (.countDown continue-release)
+        (.shutdown pool)))))
+
 (t/deftest bulkhead-cancelled-queued-submit-does-not-run
   (let [instance (pbh/create {:permits 1 :queue 10 :type :executor
                               :executor (px/cached-executor)})
