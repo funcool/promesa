@@ -157,7 +157,11 @@
             fut    (future (px/invoke instance (fn []
                                                  (reset! ran true)
                                                  :b)))]
-        (px/sleep 200)
+        (loop [n 0]
+          (when (and (< n 200) (not= 1 (:queue (pbh/get-stats instance))))
+            (px/sleep 10)
+            (recur (inc n))))
+        (t/is (= 1 (:queue (pbh/get-stats instance))))
         (.cancel fut true)
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
@@ -265,6 +269,47 @@
   (t/is (false? (pbh/bulkhead? {})))
   (t/is (false? (pbh/bulkhead? (px/cached-executor)))))
 
+(t/deftest bulkhead-inline-executor-execute-throw-keeps-permit
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                               :executor (px/current-thread-executor)})]
+    (.execute ^java.util.concurrent.Executor instance
+              ^Runnable (reify Runnable
+                          (run [_] (throw (ex-info "execute-boom" {})))))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))))
+
+(t/deftest bulkhead-inline-drain-large-backlog-completes
+  (let [instance (pbh/create {:permits 1 :queue 10000 :type :executor
+                               :executor (px/current-thread-executor)})
+        started  (java.util.concurrent.CountDownLatch. 1)
+        release  (java.util.concurrent.CountDownLatch. 1)
+        blocker  (future (px/submit instance (fn []
+                                               (.countDown started)
+                                               (.await release)
+                                               :blocker)))
+        counter  (atom 0)]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [results (loop [n 6000
+                           acc []]
+                      (if (zero? n)
+                        acc
+                        (recur (dec n)
+                               (conj acc (px/submit instance
+                                                    (fn []
+                                                      (swap! counter inc)
+                                                      :done))))))]
+        (.countDown release)
+        (t/is (= :blocker (deref (deref blocker 5000 ::timeout) 5000 ::timeout)))
+        (doseq [r results]
+          (t/is (= :done (deref r 5000 ::timeout))))
+        (t/is (= 6000 @counter))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= 0 (:queue (pbh/get-stats instance)))))
+      (finally
+        (.countDown release)))))
+
 (t/deftest bulkhead-inline-executor-body-throw-keeps-permit
   (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
                                :executor (px/current-thread-executor)})
@@ -294,7 +339,13 @@
       (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
       (let [res-b    (px/submit instance (constantly :b))
             res-c    (px/run instance (constantly :c))
-            future-d (future (px/invoke instance (constantly :d)))]
+            future-d (future (try (px/invoke instance (constantly :d))
+                                  (catch java.util.concurrent.ExecutionException e e)))]
+        (loop [n 0]
+          (when (and (< n 200) (not= 3 (:queue (pbh/get-stats instance))))
+            (px/sleep 10)
+            (recur (inc n))))
+        (t/is (= 3 (:queue (pbh/get-stats instance))))
         (reset! rejecting? true)
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
@@ -304,8 +355,9 @@
         (let [v (p/await res-c 2000 ::timeout)]
           (t/is (pu/execution-exception? v))
           (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v))))
-        (t/is (thrown? java.util.concurrent.ExecutionException
-                       (deref future-d 2000 ::timeout)))
+        (let [e (deref future-d 2000 ::timeout)]
+          (t/is (instance? java.util.concurrent.ExecutionException e))
+          (t/is (instance? java.util.concurrent.RejectedExecutionException (.getCause e))))
         (t/is (= 1 (:permits (pbh/get-stats instance))))
         (t/is (= 0 (:queue (pbh/get-stats instance))))
         (reset! rejecting? false)

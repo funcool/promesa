@@ -81,7 +81,8 @@
                      ^BlockingQueue queue
                      max-permits
                      max-queue
-                     timeout]
+                     timeout
+                     ^AtomicBoolean draining]
 
   cp/Datafiable
   (datafy [_]
@@ -205,17 +206,33 @@
   "Dispatch queued tasks while permits are available. Called both as
   the bulkhead dispatcher runnable and directly after a task releases
   its permit, so draining never depends on a further dispatcher
-  submission that the executor might reject."
+  submission that the executor might reject. A single-drainer guard
+  makes the loop iterative under inline executors: a drain re-entered
+  from a finishing task returns immediately and the active drain loop
+  picks the work up without growing the stack (no lock is held while
+  tasks run, so enqueueing from other threads never blocks behind a
+  running task). After releasing the guard the loop re-checks for
+  work that arrived during the reset window, so no completion wakeup
+  is lost."
   [bulkhead]
   (let [^Semaphore semaphore (:semaphore bulkhead)
-        ^BlockingQueue queue (:queue bulkhead)]
+        ^BlockingQueue queue (:queue bulkhead)
+        ^AtomicBoolean draining (:draining bulkhead)]
     (loop []
-      (when-let [^Task task (when (pt/-try-acquire semaphore)
-                              (if-let [task (-poll queue)]
-                                task
-                                (pt/-release semaphore)))]
-        (dispatch-task bulkhead task)
-        (recur)))))
+      (when (.compareAndSet draining false true)
+        (try
+          (loop []
+            (when-let [^Task task (when (pt/-try-acquire semaphore)
+                                    (if-let [task (-poll queue)]
+                                      task
+                                      (pt/-release semaphore)))]
+              (dispatch-task bulkhead task)
+              (recur)))
+          (finally
+            (.set draining false)))
+        (when (and (.peek queue)
+                   (pos? (.availablePermits semaphore)))
+          (recur))))))
 
 (defn- enqueue-task
   "Offer a task on the bulkhead queue and dispatch the dispatcher. When
@@ -327,7 +344,8 @@
                  queue
                  max-permits
                  max-queue
-                 timeout))
+                 timeout
+                 (AtomicBoolean. false)))
 
     (:sync :semaphore)
     (let [max-queue   (or queue Integer/MAX_VALUE)

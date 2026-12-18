@@ -377,7 +377,10 @@
 
       (finally
         (some-> buf pt/-close)
-        (pt/-unlock this)))))
+        (pt/-unlock this))))
+
+  pt/IChannelCause
+  (-cause [_] error))
 
 (defn- add-fn
   ([b] b)
@@ -385,6 +388,14 @@
    (assert (not (nil? itm)))
    (pt/-offer b itm)
    b))
+
+#?(:clj
+   (defn channel-error
+     "Return the raw cause a channel was closed with, or nil."
+     {:no-doc true}
+     [ch]
+     (when (satisfies? pt/IChannelCause ch)
+       (pt/-cause ch))))
 
 (defn channel?
   "Returns true if `o` is a channel instance or implements

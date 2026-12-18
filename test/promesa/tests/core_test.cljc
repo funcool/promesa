@@ -526,6 +526,48 @@
                                        (done)))))))
          nil))))
 
+(t/deftest all-empty-resolves-empty
+  #?(:clj
+     (do
+       (t/is (= [] (p/await (p/all []) 2000 ::timeout)))
+       (t/is (= [] (p/await (p/all [] :fail-fast true) 2000 ::timeout))))
+     :cljs
+     (t/async done
+       (let [a1 (p/all [])
+             a2 (p/all [] :fail-fast true)]
+         (->> (p/wait-all a1 a2)
+              (p/fnly (fn [_ _]
+                        (t/is (= [] (p/extract a1)))
+                        (t/is (= [] (p/extract a2)))
+                        (done))))
+         nil))))
+
+(t/deftest all-fail-fast-false-waits-for-all
+  (let [d1  (p/deferred)
+        d2  (p/deferred)
+        agg (p/all [d1 d2] :fail-fast false)]
+    (p/reject! d2 (ex-info "second" {}))
+    #?(:clj
+       (do
+         (t/is (= ::pending (p/await agg 100 ::pending)))
+         (p/resolve! d1 :one)
+         (let [v (p/await agg 2000 ::timeout)]
+           (t/is (p/rejected? agg))
+           (t/is (= "second" (ex-message (ex-cause v))))))
+       :cljs
+       (t/async done
+         (->> (p/delay 50)
+              (p/fnly (fn [_ _]
+                        (t/is (p/pending? agg))
+                        (p/resolve! d1 :one)
+                        (->> (p/delay 10)
+                             (p/fnly (fn [_ _]
+                                       (t/is (p/rejected? agg))
+                                       (t/is (= "second"
+                                                (ex-message (p/extract agg))))
+                                       (done)))))))
+         nil))))
+
 (t/deftest compose-with-any
   (let [p1 (p/any [(promise-ko 100 :fail1)
                    (promise-ko 200 :fail2)
@@ -1283,6 +1325,19 @@
           30)))))
 
 #?(:cljs
+   (t/deftest wait-all-accepts-native-and-plain-values
+     (t/async done
+       (let [agg (p/wait-all (js/Promise.resolve 1)
+                             (js/Promise.reject (js/Error. "native-boom"))
+                             3)]
+         (->> agg
+              (p/fnly (fn [_ c]
+                        (t/is (nil? c))
+                        (t/is (p/resolved? agg))
+                        (done))))
+         nil))))
+
+#?(:cljs
    (t/deftest native-promise-coerce
      (let [p1 (js/Promise. (fn [resolve reject]
                              (px/schedule! 100 #(resolve 1))))
@@ -1499,12 +1554,17 @@
    (t/deftest js-finally-non-callable-passes-through
      (t/async done
        (let [cause   (ex-info "src" {})
+             nested  (p/deferred)
              kept    (.finally (p/resolved 2) nil)
+             kept-nested (.finally (p/resolved nested) nil)
              kept-rj (.finally (p/rejected cause) nil)]
-         (->> (p/wait-all kept kept-rj)
+         (->> (p/wait-all kept kept-nested kept-rj)
               (p/fnly (fn [_ _]
                         (t/is (p/resolved? kept))
                         (t/is (= 2 (p/extract kept)))
+                        (t/is (p/resolved? kept-nested))
+                        (t/is (identical? nested (p/extract kept-nested)))
+                        (t/is (p/pending? nested))
                         (t/is (p/rejected? kept-rj))
                         (t/is (identical? cause (p/extract kept-rj)))
                         (done))))

@@ -83,20 +83,7 @@
                                             (pt/-reject! d e)))))]
      (pt/-hmap run-p (fn [_ cause]
                        (when (pt/-rejected? run-p)
-                         (pt/-reject! d #?(:clj (cond
-                                                 (instance? java.util.concurrent.CancellationException cause)
-                                                 cause
-
-                                                 (instance? java.util.concurrent.CompletionException cause)
-                                                 (or (.getCause ^java.util.concurrent.CompletionException cause)
-                                                     cause)
-
-                                                 (instance? java.util.concurrent.ExecutionException cause)
-                                                 (or (.getCause ^java.util.concurrent.ExecutionException cause)
-                                                     cause)
-
-                                                 :else cause)
-                                               :cljs cause)))))
+                         (pt/-reject! d cause))))
      d)))
 
 (defn promise?
@@ -414,7 +401,7 @@
              (fn [v exception]
                (pt/-lock lock)
                (try
-                 (if (pt/-rejected? source)
+                 (if #?(:clj exception :cljs (pt/-rejected? source))
                  (when-not (:resolved? @state)
                    (c/let [state (vswap! state (fn [state]
                                                  (c/-> state
@@ -457,7 +444,7 @@
           prom     (deferred)]
     (if (pos? total)
       (c/let [counter (atom total)]
-        (c/run! #(pt/-hmap % (fn [_ _]
+        (c/run! #(pt/-hmap (pt/-promise %) (fn [_ _]
                                (when (= 0 (swap! counter dec))
                                  (pt/-resolve! prom nil))))
                 promises))

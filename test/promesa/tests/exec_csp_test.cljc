@@ -130,6 +130,32 @@
                         (done))))
          nil))))
 
+#?(:cljs
+   (t/deftest cancel-timeout-operations-cancel-their-timers
+     (t/async done
+       (let [scheduled (atom [])
+             cancelled (atom [])
+             sched     (reify pt/IScheduler
+                           (-schedule! [_ _ms f]
+                             (let [d (p/deferred)]
+                               (swap! scheduled conj {:f f :d d})
+                               (p/catch d (fn [_]
+                                            (swap! cancelled conj d)
+                                            nil))
+                               d)))
+             ops       (with-redefs [px/default-scheduler (delay sched)]
+                         (let [ch1 (sp/chan)
+                               ch2 (sp/chan)]
+                           [(sp/put ch1 :v 1000 ::timeout)
+                            (sp/take ch2 1000 ::timeout)]))]
+         (doseq [op ops] (p/cancel op))
+         (->> (p/delay 20)
+              (p/fnly (fn [_ _]
+                        (t/is (= 2 (count @scheduled)))
+                        (t/is (= 2 (count @cancelled)))
+                        (done))))
+         nil))))
+
 (t/deftest alts-priority-with-closed-put
   (let [ready  (sp/chan :buf 1)
         closed (sp/chan)]
@@ -416,15 +442,14 @@
          (t/is (= "Can't put nil on channel" (ex-message (innermost-cause (p/await rs 2000 ::timeout))))))
        :cljs
        (t/async done
-         (->> rs
-              (p/mcat (fn [_] (sp/take ch)))
-              (p/mcat (fn [v]
-                        (t/is (= :a v))
-                        (sp/take ch)))
-              (p/fnly (fn [_ c]
-                          (t/is (= "Can't put nil on channel" (ex-message c)))
-                          (t/is (sp/closed? ch))
-                          (done))))
+         (p/handle rs (fn [_ c]
+                        (t/is (= "Can't put nil on channel" (ex-message c)))
+                        (t/is (= :a (sp/poll ch)))
+                        (let [cause (try (sp/poll ch)
+                                         (catch :default e e))]
+                          (t/is (= "Can't put nil on channel" (ex-message cause))))
+                        (t/is (sp/closed? ch))
+                        (done)))
          nil))))
 
 (t/deftest onto-chan-failure-without-close-rejects-and-stays-open
@@ -461,6 +486,34 @@
        (let [cause (try (sp/poll ch)
                         (catch clojure.lang.ExceptionInfo e e))]
          (t/is (= "seq-boom" (ex-message cause)))))))
+
+#?(:clj
+   (t/deftest onto-chan-collection-throwing-execution-exception-keeps-identity
+     (let [ee   (java.util.concurrent.ExecutionException. (ex-info "inner" {}))
+           coll (map (fn [_] (throw ee)) [:x])
+           ch   (sp/chan :buf 3)
+           rs   (sp/onto-chan ch coll)]
+       (t/is (identical? ee (ex-cause (p/await rs 2000 ::timeout))))
+       (t/is (sp/closed? ch))
+       (let [cause (try (sp/poll ch)
+                        (catch java.util.concurrent.ExecutionException e e))]
+         (t/is (identical? ee cause))))))
+
+#?(:clj
+   (t/deftest pipe-propagates-wrapper-causes-identically
+     (doseq [cause [(java.util.concurrent.CompletionException. (ex-info "wrapped" {}))
+                    (java.util.concurrent.ExecutionException. (ex-info "wrapped" {}))]]
+       (let [ch1 (sp/chan :buf 2)
+             ch2 (sp/chan :buf 2)]
+         (sp/pipe ch1 ch2)
+         (sp/offer ch1 :a)
+         (sp/close ch1 cause)
+         (t/is (= :a (sp/take! ch2 2000 ::timeout)))
+         (px/sleep 200)
+         (let [thrown (try (sp/poll ch2)
+                           (catch Throwable t t))]
+           (t/is (identical? cause thrown))
+           (t/is (sp/closed? ch2)))))))
 
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]

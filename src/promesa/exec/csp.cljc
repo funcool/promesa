@@ -196,6 +196,20 @@
        (or (.getCause ^java.util.concurrent.ExecutionException cause) cause)
        cause)))
 
+#?(:clj
+   (defn- channel-cause
+     "Recover the raw close cause from the source channel when a
+     blocking read failed: .get has already stripped one
+     CompletionException layer at that point, so the join-cause
+     fallback is only for non-channel sources."
+     [channels cause]
+     (or (some (fn [ch]
+                 (when (and (satisfies? pt/ICloseable ch)
+                            (pt/-closed? ch))
+                   (channel/channel-error ch)))
+               channels)
+         (join-cause cause))))
+
 (defn- alts*
   [ports {:keys [priority]}]
   (let [ret     (p/deferred)
@@ -381,7 +395,7 @@
                             {:done true}
                             {:put (put! to v)}))
                         (catch Throwable cause
-                          {:error (join-cause cause)}))]
+                          {:error (channel-cause [from] cause)}))]
           (cond
             (:error outcome) (when close? (pt/-close to (:error outcome)))
             (:done outcome) (when close? (pt/-close to))
@@ -418,15 +432,23 @@
    #?(:clj
       (let [source coll]
         (go-loop [coll ::uninitialized]
-          (let [outcome (try
-                          (let [coll (if (= ::uninitialized coll)
-                                       (seq source)
-                                       coll)]
-                          (if (and coll (put! ch (first coll)))
-                            {:next (next coll)}
-                            {:done true}))
-                        (catch Throwable cause
-                          {:error (join-cause cause)}))]
+          (let [outcome (let [stage (try
+                              (let [coll (if (= ::uninitialized coll)
+                                           (seq source)
+                                           coll)]
+                                {:coll coll :head (first coll)})
+                              (catch Throwable cause
+                                {:error cause}))]
+                        (if (:error stage)
+                          stage
+                          (try
+                            (if (and (:coll stage) (put! ch (:head stage)))
+                              (try {:next (next (:coll stage))}
+                                   (catch Throwable cause
+                                     {:error cause}))
+                              {:done true})
+                            (catch Throwable cause
+                              {:error (join-cause cause)}))))]
           (cond
             (:error outcome) (do (when close? (close ch (:error outcome)))
                                  (throw (:error outcome)))
@@ -506,7 +528,7 @@
                                                                  (pt/-untap mx ch))))))))
                                 {:next true})))
                           (catch Throwable cause
-                            {:error (join-cause cause)}))]
+                            {:error (channel-cause [ch] cause)}))]
             (cond
               (:error outcome) (->> @state
                                     (filter (comp true? peek))
@@ -695,8 +717,8 @@
   contains all values taken from them. The returned channel will be
   unbuffered by default, or opts can be supplied for channel creation.
   The channel will close after all the source channels have closed,
-  or as soon as a source channel closes with an error, propagating
-  that error as its own close cause."
+  or as soon as it observes a read error from a source channel,
+  propagating that error as its own close cause."
   [chs & {:as opts}]
   (let [out (chan opts)]
     (go-loop [cs (vec chs)]
@@ -710,7 +732,7 @@
                               {:next cs})))
                         {:done true})
                       (catch Throwable cause
-                        {:error (join-cause cause)}))]
+                        {:error (channel-cause cs cause)}))]
         (cond
           (:error outcome) (close out (:error outcome))
           (:done outcome) (close out)

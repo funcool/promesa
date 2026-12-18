@@ -117,6 +117,40 @@
     (t/is (= "java.util.concurrent.CancellationException"
              (.getName (class (ex-cause v1)))))))
 
+(t/deftest all-and-any-accept-minimal-completion-stage
+  (let [cf-ok  (java.util.concurrent.CompletableFuture.)
+        ms-ok  (.minimalCompletionStage cf-ok)
+        cf-ko  (java.util.concurrent.CompletableFuture.)
+        ms-ko  (.minimalCompletionStage cf-ko)
+        boom   (ex-info "minimal-boom" {})]
+    (.complete cf-ok 42)
+    (.completeExceptionally cf-ko boom)
+    (t/is (= [42] (p/await (p/all [ms-ok] :fail-fast true) 2000 ::timeout)))
+    (t/is (= 42 (p/await (p/any [ms-ok]) 2000 ::timeout)))
+    (let [v (p/await (p/all [ms-ko] :fail-fast true) 2000 ::timeout)]
+      (t/is (identical? boom (ex-cause v))))
+    (t/is (= :good (p/await (p/any [ms-ko (p/resolved :good)]) 2000 ::timeout)))))
+
+(t/deftest all-and-create-preserve-nested-cause-layer
+  (let [e       (ex-info "nested" {})
+        ee      (java.util.concurrent.ExecutionException. e)
+        ce      (java.util.concurrent.CompletionException. ee)
+        cf      (java.util.concurrent.CompletableFuture.)
+        agg     (p/all [cf])
+        agg-ff  (p/all [cf] :fail-fast true)
+        ex      (reify pt/IExecutor
+                  (-exec! [_ _task] nil)
+                  (-run! [_ _task]
+                    (let [d (java.util.concurrent.CompletableFuture.)]
+                      (.completeExceptionally d ce)
+                      d))
+                  (-submit! [_ _task] nil))
+        created (p/create (fn [_ _]) ex)]
+    (.completeExceptionally cf ce)
+    (t/is (identical? ee (ex-cause (p/await agg 2000 ::timeout))))
+    (t/is (identical? ee (ex-cause (p/await agg-ff 2000 ::timeout))))
+    (t/is (identical? ee (ex-cause (p/await created 2000 ::timeout))))))
+
 (t/deftest wrap-bindings-captures-frame-on-same-thread
   ;; binding-conveyor-fn semantics replace the whole thread frame, but
   ;; promesa restores the previous frame object afterwards, so an

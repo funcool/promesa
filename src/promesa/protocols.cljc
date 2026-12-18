@@ -99,6 +99,10 @@
   (^:no-doc -closed? [it])
   (^:no-doc -close [it] [it reason]))
 
+(defprotocol IChannelCause
+  "Used internally; no public api"
+  (^:no-doc -cause [it]))
+
 (defprotocol IBuffer
   "Used internally; no public api"
   (^:no-doc -full? [it])

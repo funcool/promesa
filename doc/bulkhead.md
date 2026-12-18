@@ -36,7 +36,7 @@ At first glance, this seems like an executor instance because it
 resembles the same API (aka `px/submit` call).
 
 Additionally to the executor interface, it also implemens the new
-`IInvokable` protocol, so you can execute a synchronous call thanks
+`IInvoke` protocol, so you can execute a synchronous call thanks
 to the `px/invoke` helper: `invoke` runs the task on the resolved
 executor and waits for it, the invoke duration bounds execution
 (interrupting the task on timeout), and task failures surface as

@@ -83,7 +83,9 @@ goog.scope(function() {
     finally (f) {
       if (!isFunction(f)) {
         // Standard JS: a non-callable argument is treated as absent.
-        return this.then(undefined, undefined);
+        // Use fmap (no flattening) so a resolved value that is itself
+        // a thenable is preserved as-is instead of being waited on.
+        return this.fmap();
       }
       // Standard JS finally: wait for the callback result, then
       // restore the original outcome unless the callback throws or
