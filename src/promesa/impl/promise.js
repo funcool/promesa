@@ -52,7 +52,7 @@ goog.scope(function() {
     }
 
     then (resolve, reject) {
-      if (reject) { this[REJECTION_HANDLED] = true; }
+      this[REJECTION_HANDLED] = true;
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({
@@ -96,7 +96,7 @@ goog.scope(function() {
     }
 
     fmap (resolve, reject) {
-      if (reject) { this[REJECTION_HANDLED] = true; }
+      this[REJECTION_HANDLED] = true;
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({
@@ -121,7 +121,7 @@ goog.scope(function() {
     }
 
     fbind (resolve, reject) {
-      if (reject) { this[REJECTION_HANDLED] = true; }
+      this[REJECTION_HANDLED] = true;
       const deferred = new PromiseImpl();
 
       this[QUEUE].push({

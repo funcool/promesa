@@ -955,6 +955,27 @@
           20)))))
 
 #?(:cljs
+   (t/deftest unhandled-rejection-transfers-to-derived-test
+     (let [reports    (atom [])
+           _          (pu/set-unhandled-rejection-handler!
+                       (fn [cause _] (swap! reports conj cause)))
+           _handled   (-> (p/rejected (ex-info "chain" {}))
+                          (p/then inc)
+                          (p/catch (constantly nil)))
+           _discarded (-> (p/rejected (ex-info "discarded" {}))
+                          (p/then inc))
+           _direct    (p/rejected (ex-info "direct" {}))]
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (t/is (= 2 (count @reports)))
+            (t/is (= #{"discarded" "direct"}
+                     (set (map ex-message @reports))))
+            (pu/set-unhandled-rejection-handler! nil)
+            (done))
+          20)))))
+
+#?(:cljs
    (t/deftest native-promise-coerce
      (let [p1 (js/Promise. (fn [resolve reject]
                              (px/schedule! 100 #(resolve 1))))
