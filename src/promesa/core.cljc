@@ -672,42 +672,47 @@
           err-s (gensym "err-")
           ign-s (gensym "ignored-")
           rej-s (gensym "reject-fn-")
-          rsv-s (gensym "resolve-fn-")]
+          rsv-s (gensym "resolve-fn-")
+          body-s (gensym "body-")
+          run-s (gensym "run-")]
     `(create
       (fn [~rsv-s ~rej-s]
         (c/let [~tsym (fn ~tsym [~@names]
-                        (c/->> (promesa.core/let [~@(c/mapcat (fn [nsym] [nsym nsym]) names)] ~@body)
-                               (promesa.core/fnly
-                                (fn [~res-s ~err-s]
-                                  (if (some? ~err-s)
-                                    (~rej-s ~err-s)
-                                    (if (recur? ~res-s)
-                                      (if (= (count (:bindings ~res-s)) ~(count names))
-                                        (do
-                                          (promesa.core/fnly
-                                           (fn [~ign-s ~err-s]
-                                             (when ~err-s
-                                               (~rej-s ~err-s)))
-                                           (promesa.exec/run
-                                            :vthread
-                                            ~(if (seq names)
-                                               `(fn [] (apply ~tsym (:bindings ~res-s)))
-                                               tsym)))
-                                          nil)
-                                        (~rej-s (ex-info "loop recur arity mismatch"
-                                                         {:expected ~(count names)
-                                                          :actual (count (:bindings ~res-s))})))
-                                      (~rsv-s ~res-s)))))))]
-          (promesa.core/fnly
-           (fn [~ign-s ~err-s]
-             (when ~err-s
-               (~rej-s ~err-s)))
-           (promesa.exec/run
-            :vthread
-            ~(if (seq names)
-               `(fn [] (~tsym ~@fvals))
-               tsym))))))))
-
+                        (c/let [~body-s (promesa.core/let [~@(c/mapcat (fn [nsym] [nsym nsym]) names)] ~@body)]
+                          (promesa.core/fnly
+                           (fn [~res-s ~err-s]
+                             (if (promesa.core/rejected? ~body-s)
+                               (~rej-s ~err-s)
+                               (if (recur? ~res-s)
+                                 (if (= (count (:bindings ~res-s)) ~(count names))
+                                   (do
+                                     (c/let [~run-s (promesa.exec/run
+                                                     :vthread
+                                                     ~(if (seq names)
+                                                        `(fn [] (apply ~tsym (:bindings ~res-s)))
+                                                        tsym))]
+                                       (promesa.core/fnly
+                                        (fn [~ign-s ~err-s]
+                                          (when (promesa.core/rejected? ~run-s)
+                                            (~rej-s ~err-s)))
+                                        ~run-s))
+                                     nil)
+                                   (~rej-s (ex-info "loop recur arity mismatch"
+                                                    {:expected ~(count names)
+                                                     :actual (count (:bindings ~res-s))})))
+                                 (~rsv-s ~res-s))))
+                           ~body-s)))]
+          (c/let [~run-s (promesa.exec/run
+                          :vthread
+                          ~(if (seq names)
+                             `(fn [] (~tsym ~@fvals))
+                             tsym))]
+            (promesa.core/fnly
+             (fn [~ign-s ~err-s]
+               (when (promesa.core/rejected? ~run-s)
+                 (~rej-s ~err-s)))
+             ~run-s))))))
+)
 (defmacro recur
   [& args]
   `(->Recur [~@args]))

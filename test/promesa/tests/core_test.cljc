@@ -815,6 +815,24 @@
                         (done))))))))
 
 
+#?(:cljs
+   (t/deftest loop-falsy-throw-rejects
+     (t/async done
+       (let [init  (p/loop [x (throw nil)] x)
+             body  (p/loop [x 1] (throw nil))
+             doseq (p/async-doseq [x (js* "(async function*(){ yield 1; })()")]
+                       (throw nil))]
+         (->> (p/wait-all init body doseq)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? init))
+                        (t/is (nil? (p/extract init)))
+                        (t/is (p/rejected? body))
+                        (t/is (nil? (p/extract body)))
+                        (t/is (p/rejected? doseq))
+                        (t/is (nil? (p/extract doseq)))
+                        (done))))
+         nil))))
+
 (t/deftest loop-failures-reject
   (let [init  (p/loop [x (throw (ex-info "init" {}))] x)
         arity (p/loop [x 1] (p/recur 1 2))]
