@@ -140,3 +140,47 @@
                    (px/invoke instance handler))]
     (t/is (= 2 result1))
     (t/is (= 12 result2))))
+
+(t/deftest bulkhead-dispatch-rejection-settles-submit
+  (let [pool         (px/cached-executor)
+        reject-next  (atom false)
+        rejecting    (reify java.util.concurrent.Executor
+                       (execute [_ runnable]
+                         (if (and @reject-next
+                                  (= "promesa.exec.bulkhead.Task"
+                                     (.getName (class runnable))))
+                           (do (reset! reject-next false)
+                               (throw (java.util.concurrent.RejectedExecutionException. "test-reject")))
+                           (.execute ^java.util.concurrent.ExecutorService pool ^Runnable runnable))))
+        instance     (pbh/create {:permits 1 :queue 10 :type :executor :executor rejecting})
+        started      (java.util.concurrent.CountDownLatch. 1)
+        release      (java.util.concurrent.CountDownLatch. 1)
+        res-a        (px/submit instance (fn []
+                                           (.countDown started)
+                                           (.await release)
+                                           :a))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [res-b (px/submit instance (constantly :b))
+            res-c (px/submit instance (constantly :c))]
+        (reset! reject-next true)
+        (.countDown release)
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (let [v (p/await res-b 5000 ::timeout)]
+          (t/is (pu/execution-exception? v))
+          (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v))))
+        (t/is (= :c (deref res-c 5000 ::timeout)))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        ;; Plain execute has no promise to settle, but the permit must return.
+        (reset! reject-next true)
+        (let [ran (atom false)]
+          (.execute ^java.util.concurrent.Executor instance
+                    ^Runnable (reify Runnable
+                                (run [_] (reset! ran true))))
+          (px/sleep 300)
+          (t/is (false? @ran))
+          (t/is (= 1 (:permits (pbh/get-stats instance)))))
+        (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
+      (finally
+        (.countDown release)
+        (.shutdown pool)))))

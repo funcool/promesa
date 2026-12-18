@@ -52,7 +52,9 @@
   []
   (System/currentTimeMillis))
 
-(deftype Task [bulkhead f inst]
+(declare enqueue-task)
+
+(deftype Task [bulkhead f inst settler]
   clojure.core/Inst
   (inst-ms* [_] inst)
 
@@ -87,14 +89,61 @@
      :max-queue max-queue
      :timeout timeout})
 
+  pt/IExecutor
+
+  (-exec! [this f]
+    (enqueue-task this f nil)
+    nil)
+
+  (-run! [this f]
+    (let [^CompletableFuture result (CompletableFuture.)]
+      (enqueue-task this
+                    (fn []
+                      (try (f)
+                           (.complete result nil)
+                           (catch Throwable cause
+                             (.completeExceptionally result cause))))
+                    (fn [cause]
+                      (.completeExceptionally result cause)))
+      result))
+
+  (-submit! [this f]
+    (let [^CompletableFuture result (CompletableFuture.)]
+      (enqueue-task this
+                    (fn []
+                      (try (.complete result (f))
+                           (catch Throwable cause
+                             (.completeExceptionally result cause))))
+                    (fn [cause]
+                      (.completeExceptionally result cause)))
+      result))
+
   pt/IInvoke
+
   (-invoke [this f]
-    (let [task (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))]
-      (px/execute-future-task this task)
+    (let [^CompletableFuture result (CompletableFuture.)
+          runner (atom nil)
+          wrapped (px/wrap-bindings f)]
       (try
-        (.get task)
+        (enqueue-task this
+                      (fn []
+                        (when-not (.isCancelled result)
+                          (reset! runner (Thread/currentThread))
+                          (try (.complete result (wrapped))
+                               (catch Throwable cause
+                                 (.completeExceptionally result cause))
+                               (finally
+                                 (reset! runner nil)))))
+                      (fn [cause]
+                        (.completeExceptionally result cause)))
+        (catch Throwable cause
+          (throw (java.util.concurrent.ExecutionException. cause))))
+      (try
+        (.get result)
         (catch InterruptedException cause
-          (.cancel task true)
+          (.cancel result true)
+          (when-let [thread @runner]
+            (.interrupt ^Thread thread))
           (.interrupt (Thread/currentThread))
           (throw cause)))))
 
@@ -102,49 +151,88 @@
     (let [timeout (if (instance? Duration ms-or-duration)
                     (.toMillis ^Duration ms-or-duration)
                     (long ms-or-duration))
-          task    (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))]
-      (px/execute-future-task this task)
+          ^CompletableFuture result (CompletableFuture.)
+          runner (atom nil)
+          wrapped (px/wrap-bindings f)]
       (try
-        (.get task ^long timeout TimeUnit/MILLISECONDS)
+        (enqueue-task this
+                      (fn []
+                        (when-not (.isCancelled result)
+                          (reset! runner (Thread/currentThread))
+                          (try (.complete result (wrapped))
+                               (catch Throwable cause
+                                 (.completeExceptionally result cause))
+                               (finally
+                                 (reset! runner nil)))))
+                      (fn [cause]
+                        (.completeExceptionally result cause)))
+        (catch Throwable cause
+          (throw (java.util.concurrent.ExecutionException. cause))))
+      (try
+        (.get result ^long timeout TimeUnit/MILLISECONDS)
         (catch java.util.concurrent.TimeoutException cause
-          (.cancel task true)
+          (.cancel result true)
+          (when-let [thread @runner]
+            (.interrupt ^Thread thread))
           (throw cause))
         (catch InterruptedException cause
-          (.cancel task true)
+          (.cancel result true)
+          (when-let [thread @runner]
+            (.interrupt ^Thread thread))
           (.interrupt (Thread/currentThread))
           (throw cause)))))
 
   Executor
   (execute [this f]
-    (log "cmd:" "Bulkhead/execute" "f:" (hash f) timeout)
-    (let [task (Task. this f (instant))
-          res  (if timeout
-                 (-offer queue task timeout)
-                 (-offer queue task))]
-
-      (when-not res
-        (let [size  (.size queue)
-              hint  (str "bulkhead: queue max capacity reached (" max-queue ")")
-              props {:type :bulkhead-error
-                     :code :capacity-limit-reached
-                     :size size}]
-          (throw (ex-info hint props))))
-
-      (log "cmd:" "Bulkhead/-offer" "queue" (.size queue))
-      (.execute ^Executor executor ^Runnable this)))
+    (enqueue-task this f nil))
 
   Runnable
   (run [this]
     (log "cmd:" "Bulkhead/run" "queue:" (.size queue) "permits:" (.availablePermits semaphore))
     (loop []
       (log "cmd:" "Bulkhead/run$loop1" "queue:" (.size queue) "permits:" (.availablePermits semaphore))
-      (when-let [task (when (pt/-try-acquire semaphore)
+      (when-let [^Task task (when (pt/-try-acquire semaphore)
                         (if-let [task (-poll queue)]
                           task
                           (pt/-release semaphore)))]
         (log "cmd:" "Bulkhead/run$loop2" "task:" (hash task) "available-permits:" (.availablePermits semaphore))
-        (.execute ^Executor executor ^Runnable task)
+        (try
+          (.execute ^Executor executor ^Runnable task)
+          (catch Throwable cause
+            (psm/release semaphore :permits 1)
+            (when-let [settler (.-settler task)]
+              (try (settler cause)
+                   (catch Throwable _ignored)))))
         (recur)))))
+
+(defn- enqueue-task
+  "Offer a task on the bulkhead queue and dispatch the dispatcher. When
+  `settler` is given, a dispatch failure removes the task from the queue
+  and settles its promise with the rejection cause instead of throwing;
+  without a settler the failure is thrown to the caller after removal."
+  [bulkhead f settler]
+  (let [task (Task. bulkhead f (instant) settler)
+        ^BlockingQueue queue (:queue bulkhead)
+        ^Executor executor (:executor bulkhead)
+        timeout (:timeout bulkhead)
+        res     (if timeout
+                  (-offer queue task timeout)
+                  (-offer queue task))]
+    (when-not res
+      (let [size  (.size queue)
+            hint  (str "bulkhead: queue max capacity reached (" (:max-queue bulkhead) ")")
+            props {:type :bulkhead-error
+                   :code :capacity-limit-reached
+                   :size size}]
+        (throw (ex-info hint props))))
+    (try
+      (.execute executor ^Runnable bulkhead)
+      (catch Throwable cause
+        (when (.remove queue task)
+          (when settler
+            (settler cause))
+          (when-not settler
+            (throw cause)))))))
 
 (ns-unmap *ns* '->Bulkhead)
 (ns-unmap *ns* 'map->Bulkhead)
