@@ -18,15 +18,15 @@ Here you can look a detailed [documentation][1].
 deps.edn:
 
 ```clojure
-funcool/promesa {:mvn/version "12.0.1"}
+funcool/promesa {:mvn/version "12.1.0-809"}
 ```
 
 You also can get it via git:
 
 ```clojure
 funcool/promesa
-{:git/sha "7d841fc"
- :git/tag "12.0.1"
+{:git/sha "1dc769b"
+ :git/tag "12.1.0"
  :git/url "https://github.com/funcool/promesa"}
 ```
 
