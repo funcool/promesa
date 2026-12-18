@@ -217,6 +217,7 @@
 (defn chain
   "Chain variable number of functions to be executed serially using
   `then`."
+  ([p] (pt/-promise p))
   ([p f] (then p f))
   ([p f & fs] (c/reduce then p (cons f fs))))
 
@@ -796,24 +797,31 @@
     (throw (ex-info "async-doseq is only supported in ClojureScript" {})))
   (c/let [iterable-sym (gensym "iterable-")
           iterator-sym (gensym "iterator-")
+          loop-sym     (gensym "loop-")
           result-sym   (gensym "result-")
           val-sym      (gensym "val-")
           err-sym      (gensym "err-")]
     `(promesa.core/let [~iterable-sym ~iterable
                         ~iterator-sym (~'js* "~{}[Symbol.asyncIterator]()" ~iterable-sym)]
-       (promesa.core/finally
-         (promesa.core/loop []
-           (promesa.core/let [~result-sym (.next ~iterator-sym)]
-             (if (.-done ~result-sym)
-               nil
-               (promesa.core/let [~binding (.-value ~result-sym)]
-                 ~@body
-                 (promesa.core/recur)))))
-         (fn [~val-sym ~err-sym]
-           (try
-             (when-let [ret# (aget ~iterator-sym "return")]
-               (.call ret# ~iterator-sym))
-             (catch :default _# nil)))))))
+       (clojure.core/let [~loop-sym (promesa.core/loop []
+                                      (promesa.core/let [~result-sym (.next ~iterator-sym)]
+                                        (if (.-done ~result-sym)
+                                          nil
+                                          (promesa.core/let [~binding (.-value ~result-sym)]
+                                            ~@body
+                                            (promesa.core/recur)))))]
+         (promesa.core/handle ~loop-sym
+           (fn [~val-sym ~err-sym]
+             (if (promesa.core/rejected? ~loop-sym)
+               (promesa.core/let [_# (promesa.core/handle
+                                      (promesa.core/promise
+                                       (try
+                                         (when-let [ret# (aget ~iterator-sym "return")]
+                                           (.call ret# ~iterator-sym))
+                                         (catch :default ret-err# ret-err#)))
+                                      (fn [_# _#] nil))]
+                 (throw ~err-sym))
+               ~val-sym)))))))
 
 (defmacro doseq
   "Simplified version of `doseq` which takes one binding and a seq, and

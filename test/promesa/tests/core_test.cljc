@@ -833,6 +833,25 @@
          nil))))
 
 
+(t/deftest chain-with-no-forms
+  #?(:clj
+     (do
+       (t/is (= 1 @(p/-> 1)))
+       (t/is (= 1 @(p/->> (p/resolved 1))))
+       (t/is (= 1 @(p/chain (p/resolved 1)))))
+     :cljs
+     (t/async done
+       (let [p1 (p/-> 1)
+             p2 (p/->> (p/resolved 1))
+             p3 (p/chain (p/resolved 1))]
+         (->> (p/all [p1 p2 p3])
+              (p/fnly (fn [vs c]
+                        (t/is (nil? c))
+                        (t/is (= [1 1 1] vs))
+                        (done))))
+         nil))))
+
+
 ;; --- Threading tests
 
 (defn future-inc [x]
@@ -978,10 +997,62 @@
        (t/async done
          (p/handle p (fn [_ c]
                        (t/is (= "boom" (ex-message c)))
-                       (js/setTimeout (fn []
-                                        (t/is (true? @cleaned))
-                                        (done))
-                                      10)))))))
+                       (t/is (true? @cleaned))
+                       (done)))))))
+
+#?(:cljs
+   (t/deftest async-doseq-success-does-not-call-return
+     (let [return-calls (atom 0)
+           iterator     (js-obj
+                         "next" (fn [] (js/Promise.resolve #js {:done true}))
+                         "return" (fn []
+                                    (swap! return-calls inc)
+                                    (js/Promise.resolve #js {:done true})))
+           iterable     (js-obj)
+           _            (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+           p            (p/async-doseq [x iterable] x)]
+       (t/async done
+         (p/handle p (fn [v c]
+                       (t/is (nil? c))
+                       (t/is (nil? v))
+                       (t/is (= 0 @return-calls))
+                       (done)))))))
+
+#?(:cljs
+   (t/deftest async-doseq-awaits-async-cleanup
+     (let [cleaned  (atom false)
+           iterator (js-obj
+                     "next" (fn [] (js/Promise.resolve #js {:done false :value 1}))
+                     "return" (fn []
+                                (js/Promise. (fn [resolve]
+                                               (js/setTimeout (fn []
+                                                                  (reset! cleaned true)
+                                                                  (resolve #js {:done true}))
+                                                              20)))))
+           iterable (js-obj)
+           _        (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+           p        (p/async-doseq [x iterable]
+                      (throw (ex-info "boom" {})))]
+       (t/async done
+         (p/handle p (fn [_ c]
+                       (t/is (= "boom" (ex-message c)))
+                       (t/is (true? @cleaned))
+                       (done)))))))
+
+#?(:cljs
+   (t/deftest async-doseq-cleanup-failure-does-not-mask-error
+     (let [iterator (js-obj
+                     "next" (fn [] (js/Promise.resolve #js {:done false :value 1}))
+                     "return" (fn []
+                                (js/Promise.reject (js/Error. "cleanup-fail"))))
+           iterable (js-obj)
+           _        (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+           p        (p/async-doseq [x iterable]
+                      (throw (ex-info "boom" {})))]
+       (t/async done
+         (p/handle p (fn [_ c]
+                       (t/is (= "boom" (ex-message c)))
+                       (done)))))))
 
 (t/deftest unhandled-rejection-handler-api-test
   (let [handler (fn [_ _])]
