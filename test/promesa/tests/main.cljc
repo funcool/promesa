@@ -1,20 +1,30 @@
 (ns promesa.tests.main
   (:require
-   [clojure.test :as t]
-   [promesa.tests.core-test]))
+   [clojure.test :as t])
+  #?(:clj (:require [promesa.tests.core-test]
+                    [promesa.tests.exec-test]
+                    [promesa.tests.exec-bulkhead-test]
+                    [promesa.tests.exec-csp-test]
+                    [promesa.tests.exec-csp-buffers-test]))
+  #?(:cljs (:require [promesa.tests.core-test]
+                     [promesa.tests.exec-csp-test]
+                     [promesa.tests.exec-csp-buffers-test]
+                     [promesa.tests.promise-scheduling-test])))
 
 #?(:cljs
    (do
      (enable-console-print!)
      (set! *main-cli-fn* #(t/run-tests
                            'promesa.tests.core-test
-                           )))
+                           'promesa.tests.exec-csp-test
+                           'promesa.tests.exec-csp-buffers-test
+                           'promesa.tests.promise-scheduling-test)))
    :clj
    (defn -main
      [& args]
-     (let [{:keys [fail]} (t/run-all-tests #"^promesa.tests.*")]
-       (if (pos? fail)
-         (System/exit fail)
+     (let [{:keys [fail error]} (t/run-all-tests #"^promesa.tests.*")]
+       (if (pos? (+ fail error))
+         (System/exit 1)
          (System/exit 0)))))
 
 #?(:cljs
