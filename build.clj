@@ -1,12 +1,13 @@
 (ns build
   (:refer-clojure :exclude [compile])
   (:require
+   [clojure.string :as str]
    [clojure.tools.build.api :as b]
    [cljs.build.api :as api]))
 
 (def lib 'funcool/promesa)
-;; (def version (format "12.0.0-%s" (b/git-count-revs nil)))
-(def version (format "12.0.1" (b/git-count-revs nil)))
+(def version-base (str/trim (slurp "VERSION")))
+(def version (str version-base "-" (b/git-count-revs nil)))
 (def class-dir "target/classes")
 (def basis (b/create-basis {:project "deps.edn"}))
 (def jar-file (format "target/%s-%s.jar" (name lib) version))
