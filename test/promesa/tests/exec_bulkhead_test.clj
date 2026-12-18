@@ -154,20 +154,18 @@
     (try
       (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
       (let [ran    (atom false)
-            fut    (future (px/invoke instance (fn []
-                                                 (reset! ran true)
-                                                 :b)))]
+            exited (java.util.concurrent.CountDownLatch. 1)
+            fut    (future (try (px/invoke instance (fn []
+                                                      (reset! ran true)
+                                                      :b))
+                                (finally (.countDown exited))))]
         (loop [n 0]
           (when (and (< n 200) (not= 1 (:queue (pbh/get-stats instance))))
             (px/sleep 10)
             (recur (inc n))))
         (t/is (= 1 (:queue (pbh/get-stats instance))))
         (.cancel fut true)
-        (loop [n 0]
-          (when (and (< n 200) (not (.isDone fut)))
-            (px/sleep 10)
-            (recur (inc n))))
-        (t/is (.isDone fut))
+        (t/is (.await exited 2 java.util.concurrent.TimeUnit/SECONDS))
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
         (px/sleep 300)

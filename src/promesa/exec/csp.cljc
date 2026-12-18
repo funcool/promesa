@@ -29,7 +29,12 @@
    [promesa.exec.csp.buffers :as buffers]
    [promesa.exec.csp.channel :as channel]
    [promesa.protocols :as pt]
-   [promesa.util :as pu]))
+   [promesa.util :as pu])
+  #?(:clj
+     (:import
+      java.util.concurrent.CompletableFuture
+      java.util.concurrent.CountDownLatch
+      java.util.function.BiFunction)))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -209,6 +214,28 @@
                    (channel/channel-error ch)))
                channels)
          (join-cause cause))))
+
+#?(:clj
+   (defn- blocking-put-result
+     "Put a value and wait for the outcome, capturing the raw
+     rejection object through a native handle callback before any
+     .get translation can strip a layer from it. A synchronous throw
+     from the put call itself is likewise preserved as-is."
+     [port val]
+     (let [stage (try {:promise (put port val)}
+                      (catch Throwable cause {:error cause}))]
+       (if (:error stage)
+         stage
+         (let [result (volatile! ::pending)
+               latch  (CountDownLatch. 1)]
+           (.handle ^CompletableFuture (:promise stage)
+                    (reify BiFunction
+                      (apply [_ v ex]
+                        (vreset! result (if ex {:error ex} {:result v}))
+                        (.countDown latch)
+                        nil)))
+           (.await latch)
+           @result)))))
 
 (defn- alts*-internal
   [ports {:keys [priority]} failure]
@@ -400,14 +427,11 @@
                outcome      (cond
                               (:error read-outcome) read-outcome
                               (nil? (:v read-outcome)) {:done true}
-                               :else (let [stage (try {:promise (put to (:v read-outcome))}
-                                                        (catch Throwable cause {:error cause}))]
-                                         (if (:error stage)
-                                           stage
-                                           (try
-                                             (p/join (:promise stage))
-                                             {:put true}
-                                             (catch Throwable cause {:error (join-cause cause)})))))]
+                               :else (let [res (blocking-put-result to (:v read-outcome))]
+                                         (cond
+                                           (:error res) res
+                                           (:result res) {:put true}
+                                           :else {:done true})))]
            (cond
              (:error outcome) (when close? (pt/-close to (:error outcome)))
              (:done outcome) (when close? (pt/-close to))
@@ -455,18 +479,13 @@
                           stage
                           (if-not (:coll stage)
                             {:done true}
-                            (let [put-stage (try {:promise (put ch (:head stage))}
-                                                 (catch Throwable cause {:error cause}))]
-                              (if (:error put-stage)
-                                put-stage
-                                (try
-                                  (if (p/join (:promise put-stage))
-                                    (try {:next (next (:coll stage))}
-                                         (catch Throwable cause
-                                           {:error cause}))
-                                    {:done true})
-                                  (catch Throwable cause
-                                    {:error (join-cause cause)})))))))]
+                            (let [res (blocking-put-result ch (:head stage))]
+                              (cond
+                                (:error res) res
+                                (:result res) (try {:next (next (:coll stage))}
+                                                    (catch Throwable cause
+                                                      {:error cause}))
+                                :else {:done true})))))]
           (cond
             (:error outcome) (do (when close? (close ch (:error outcome)))
                                  (throw (:error outcome)))
@@ -540,14 +559,19 @@
                               read-outcome
                               (if (nil? (:v read-outcome))
                                 {:done true}
-                                (do
-                                  (p/join
-                                   (p/wait-all* (for [ch (keys @state)]
-                                                  (->> (put ch (:v read-outcome))
-                                                       (p/fnly (fn [v _]
-                                                                 (when-not v
-                                                                   (pt/-untap mx ch))))))))
-                                  {:next true}))))
+                                (let [taps  (vec (keys @state))
+                                      stage (try {:promises (mapv #(put % (:v read-outcome)) taps)}
+                                                 (catch Throwable cause {:error cause}))]
+                                  (if (:error stage)
+                                    stage
+                                    (do
+                                      (p/join
+                                       (p/wait-all* (for [[tap prom] (map vector taps (:promises stage))]
+                                                      (->> prom
+                                                           (p/fnly (fn [v _]
+                                                                     (when-not v
+                                                                       (pt/-untap mx tap))))))))
+                                      {:next true}))))))
                           (catch Throwable cause
                             {:error (join-cause cause)}))]
             (cond
@@ -749,14 +773,10 @@
                         (let [[v c] (p/join (alts*-internal cs {} failure))]
                           (if (nil? v)
                             {:next (filterv #(not= c %) cs)}
-                            (let [stage (try {:promise (put out v)}
-                                             (catch Throwable cause {:error cause}))]
-                              (if (:error stage)
-                                stage
-                                (try
-                                  (p/join (:promise stage))
-                                  {:next cs}
-                                  (catch Throwable cause {:error (join-cause cause)}))))))
+                            (let [res (blocking-put-result out v)]
+                              (if (:error res)
+                                res
+                                {:next cs}))))
                         {:done true})
                       (catch Throwable cause
                         {:error (or (:cause @failure) (join-cause cause))}))]

@@ -576,6 +576,80 @@
        (px/sleep 300)
        (t/is (identical? ee @closed-cause)))))
 
+#?(:clj
+   (t/deftest onto-chan-put-rejected-completion-keeps-identity
+     (let [inner        (ex-info "inner" {})
+           ee           (java.util.concurrent.ExecutionException. inner)
+           ce           (java.util.concurrent.CompletionException. ee)
+           closed-cause (atom nil)
+           port         (reify
+                          pt/IWriteChannel
+                          (-put [_ _val handler]
+                            (when-let [f (pt/-commit handler)]
+                              (f false ce))
+                            nil)
+                          pt/ICloseable
+                          (-closed? [_] (some? @closed-cause))
+                          (-close [_] nil)
+                          (-close [_ cause] (reset! closed-cause cause)))
+           rs           (sp/onto-chan port [:x] true)]
+       (t/is (identical? ee (ex-cause (p/await rs 2000 ::timeout))))
+       (t/is (identical? ce @closed-cause)))))
+
+#?(:clj
+   (t/deftest pipe-stops-after-destination-returns-false
+     (let [attempts (atom 0)
+           dest     (reify
+                      pt/IWriteChannel
+                      (-put [_ _val handler]
+                        (swap! attempts inc)
+                        (when-let [f (pt/-commit handler)]
+                          (f false))
+                        nil)
+                      pt/ICloseable
+                      (-closed? [_] false)
+                      (-close [_] nil)
+                      (-close [_ _cause] nil))
+           src      (sp/chan :buf 2)]
+       (sp/pipe src dest)
+       (sp/offer src :a)
+       (sp/offer src :b)
+       (px/sleep 300)
+       (t/is (= 1 @attempts))
+       (t/is (= :b (sp/poll src))))))
+
+#?(:clj
+   (t/deftest mult-sync-put-failure-keeps-identity
+     (let [ee           (java.util.concurrent.ExecutionException. (ex-info "tap-inner" {}))
+           closed-cause (atom nil)
+           dest         (reify
+                          pt/IWriteChannel
+                          (-put [_ _val _handler] (throw ee))
+                          pt/ICloseable
+                          (-closed? [_] (some? @closed-cause))
+                          (-close [_] nil)
+                          (-close [_ cause] (reset! closed-cause cause)))
+           src          (sp/chan :buf 2)
+           m            (sp/mult* src)]
+       (sp/tap m dest)
+       (sp/offer src :a)
+       (px/sleep 300)
+       (t/is (identical? ee @closed-cause)))))
+
+#?(:clj
+   (t/deftest merge-internal-alts-transports-selected-cause
+     (let [a       (sp/chan :buf 2)
+           b       (sp/chan :buf 2)
+           cause-a (ex-info "a-boom" {})
+           cause-b (ex-info "b-boom" {})
+           failure (atom nil)]
+       (sp/close a cause-a)
+       (sp/close b cause-b)
+       (try (p/join (#'sp/alts*-internal [b a] {:priority true} failure))
+            (catch Throwable _))
+       (t/is (identical? b (:port @failure)))
+       (t/is (identical? cause-b (:cause @failure))))))
+
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]
     #?(:clj

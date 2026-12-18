@@ -207,12 +207,20 @@
   (let [^Semaphore semaphore (:semaphore bulkhead)
         ^BlockingQueue queue (:queue bulkhead)]
     (loop []
-      (when-let [^Task task (when (pt/-try-acquire semaphore)
-                              (if-let [task (-poll queue)]
-                                task
-                                (pt/-release semaphore)))]
-        (dispatch-task bulkhead task)
-        (recur)))))
+      (if (pt/-try-acquire semaphore)
+        (if-let [^Task task (-poll queue)]
+          (do
+            (dispatch-task bulkhead task)
+            (recur))
+          ;; Queue was empty under this permit: release it, then
+          ;; re-check --- work enqueued between the empty poll and
+          ;; the release had its dispatcher fail to acquire and exit,
+          ;; so this drainer must not leave it stranded.
+          (do
+            (pt/-release semaphore)
+            (when (.peek queue)
+              (recur))))
+        nil))))
 
 (defn- drain-queue
   "Dispatch queued tasks while permits are available. Called directly
