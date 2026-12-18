@@ -77,6 +77,102 @@
     (t/is (= 2 (sp/poll ch)))
     (t/is (= nil (sp/poll ch)))))
 
+(t/deftest terminating-transducer-aborted-put-reports-false
+  (let [ch (sp/chan :buf 1 :xf (take 2))
+        p1 (sp/put ch 1)
+        p2 (sp/put ch 2)
+        p3 (sp/put ch 3)]
+    (t/is (= 1 (sp/poll ch)))
+    #?(:clj
+       (do
+         (t/is (= true (deref p1 2000 ::timeout)))
+         (t/is (= true (deref p2 2000 ::timeout)))
+         (t/is (= false (deref p3 2000 ::timeout)))
+         (t/is (= 2 (sp/poll ch)))
+         (t/is (nil? (sp/poll ch)))
+         (t/is (sp/closed? ch)))
+       :cljs
+       (t/async done
+         (->> (p/wait-all p1 p2 p3)
+              (p/fnly (fn [_ _]
+                        (t/is (= true (p/extract p1)))
+                        (t/is (= true (p/extract p2)))
+                        (t/is (= false (p/extract p3)))
+                        (t/is (= 2 (sp/poll ch)))
+                        (t/is (nil? (sp/poll ch)))
+                        (t/is (sp/closed? ch))
+                        (done))))
+         nil))))
+
+(t/deftest alts-priority-with-closed-put
+  (let [ready  (sp/chan :buf 1)
+        closed (sp/chan)]
+    (sp/offer ready :ready)
+    (sp/close closed)
+    #?(:clj
+       (do
+         (t/is (= [:ready ready] (sp/alts! [ready [closed :x]] :priority true)))
+         (sp/offer ready :ready)
+         (t/is (= [false closed] (sp/alts! [[closed :x] ready] :priority true)))
+         (doseq [_ (range 5)]
+           (t/is (contains? #{false ::timeout}
+                            (deref (sp/put closed :x 0 ::timeout) 2000 ::hang)))))
+       :cljs
+       (t/async done
+         (->> (sp/alts [ready [closed :x]] :priority true)
+              (p/mcat (fn [r]
+                        (t/is (= [:ready ready] r))
+                        (sp/offer ready :ready)
+                        (sp/alts [[closed :x] ready] :priority true)))
+              (p/mcat (fn [r]
+                        (t/is (= [false closed] r))
+                        (p/all (repeatedly 5 #(sp/put closed :x 0 ::timeout)))))
+              (p/fnly (fn [vs c]
+                        (t/is (nil? c))
+                        (t/is (every? #(contains? #{false ::timeout} %) vs))
+                        (done))))
+         nil))))
+
+(t/deftest mult-untaps-closed-tap
+  (let [attempts (atom 0)
+        closed?  (atom false)
+        fake     (reify
+                   pt/IWriteChannel
+                   (-put [_ _val handler]
+                     (swap! attempts inc)
+                     (when-let [f (pt/-commit handler)]
+                       (f (not @closed?)))))
+        mch      (sp/mult)]
+    (sp/tap mch fake)
+    #?(:clj
+       (do
+         (px/sleep 200)
+         (sp/>! mch :a)
+         (px/sleep 200)
+         (reset! closed? true)
+         (sp/>! mch :b)
+         (px/sleep 200)
+         (sp/>! mch :c)
+         (px/sleep 200)
+         (t/is (= 2 @attempts))
+         (sp/close mch))
+       :cljs
+       (t/async done
+         (->> (sp/put mch :a)
+              (p/mcat (fn [_] (p/delay 50)))
+              (p/mcat (fn [_]
+                        (reset! closed? true)
+                        (sp/put mch :b)))
+              (p/mcat (fn [_] (p/delay 50)))
+              (p/mcat (fn [_] (sp/put mch :c)))
+              (p/mcat (fn [_] (p/delay 50)))
+              (p/fnly (fn [_ c]
+                        (t/is (nil? c))
+                        (t/is (= 2 @attempts))
+                        (sp/close mch)
+                        (done))))
+         nil))))
+
 (t/deftest chan-with-stateful-transducer
   (let [ch (sp/chan :buf 1 :xf (partition-by identity))]
     (sp/put ch 1) ; starts as transducer state, fills buffer when 2 arrives

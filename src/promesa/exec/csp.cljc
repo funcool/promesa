@@ -463,7 +463,7 @@
                  (p/wait-all* (for [ch (keys @state)]
                                 (->> (put ch v)
                                      (p/fnly (fn [v _]
-                                               (when (nil? v)
+                                               (when-not v
                                                  (pt/-untap mx ch))))))))
                 (recur)))))
         :cljs
@@ -477,7 +477,7 @@
                            (->> (p/wait-all* (for [ch (-> @state keys vec)]
                                                (->> (put ch v)
                                                     (p/fnly (fn [v _]
-                                                              (when (nil? v)
+                                                              (when-not v
                                                                 (pt/-untap mx ch)))))))
                                 (p/fmap (fn [_] (p/recur))))))))))
 

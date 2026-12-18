@@ -153,7 +153,7 @@
   (loop []
     (when-let [[putter] (mlist/remove-first puts)]
       (when-let [put-fn (commit putter)]
-        (px/exec executor (partial put-fn true)))
+        (px/exec executor (partial put-fn false)))
       (recur))))
 
 (defn- process-pending-takes
@@ -276,9 +276,8 @@
     (try
       (pt/-cleanup this)
       (if @closed
-        (let [put-fn (commit handler)]
-          (put-fn false)
-          nil)
+        (when-let [put-fn (commit handler)]
+          (put-fn false))
         (if buf
           (if (pt/-full? buf)
             (do
