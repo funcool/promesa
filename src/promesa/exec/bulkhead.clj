@@ -53,7 +53,7 @@
   []
   (System/currentTimeMillis))
 
-(declare enqueue-task drain-queue)
+(declare enqueue-task drain-queue drain-loop)
 
 (deftype Task [bulkhead f inst settler started]
   clojure.core/Inst
@@ -82,7 +82,7 @@
                      max-permits
                      max-queue
                      timeout
-                     ^AtomicBoolean draining]
+                     ^ThreadLocal drain-local]
 
   cp/Datafiable
   (datafy [_]
@@ -181,7 +181,7 @@
 
   Runnable
   (run [this]
-    (drain-queue this)))
+    (drain-loop this)))
 
 (defn- dispatch-task
   "Hand one already-permitted task to the underlying executor. A
@@ -202,37 +202,36 @@
             (try (settler cause)
                  (catch Throwable _ignored))))))))
 
-(defn- drain-queue
-  "Dispatch queued tasks while permits are available. Called both as
-  the bulkhead dispatcher runnable and directly after a task releases
-  its permit, so draining never depends on a further dispatcher
-  submission that the executor might reject. A single-drainer guard
-  makes the loop iterative under inline executors: a drain re-entered
-  from a finishing task returns immediately and the active drain loop
-  picks the work up without growing the stack (no lock is held while
-  tasks run, so enqueueing from other threads never blocks behind a
-  running task). After releasing the guard the loop re-checks for
-  work that arrived during the reset window, so no completion wakeup
-  is lost."
+(defn- drain-loop
   [bulkhead]
   (let [^Semaphore semaphore (:semaphore bulkhead)
-        ^BlockingQueue queue (:queue bulkhead)
-        ^AtomicBoolean draining (:draining bulkhead)]
+        ^BlockingQueue queue (:queue bulkhead)]
     (loop []
-      (when (.compareAndSet draining false true)
-        (try
-          (loop []
-            (when-let [^Task task (when (pt/-try-acquire semaphore)
-                                    (if-let [task (-poll queue)]
-                                      task
-                                      (pt/-release semaphore)))]
-              (dispatch-task bulkhead task)
-              (recur)))
-          (finally
-            (.set draining false)))
-        (when (and (.peek queue)
-                   (pos? (.availablePermits semaphore)))
-          (recur))))))
+      (when-let [^Task task (when (pt/-try-acquire semaphore)
+                              (if-let [task (-poll queue)]
+                                task
+                                (pt/-release semaphore)))]
+        (dispatch-task bulkhead task)
+        (recur)))))
+
+(defn- drain-queue
+  "Dispatch queued tasks while permits are available. Called directly
+  after a task releases its permit, so draining never depends on a
+  further dispatcher submission that the executor might reject.
+  Re-entry on the same thread (a finishing inline task) returns
+  immediately and the active loop picks the work up iteratively
+  without growing the stack; drains on other threads proceed
+  concurrently and use any free permits, bounded by the semaphore.
+  The dispatcher runnable itself always drains via drain-loop, so an
+  invoke nested inside a running task can use a free permit."
+  [bulkhead]
+  (let [^ThreadLocal local (:drain-local bulkhead)]
+    (when-not (true? (.get local))
+      (.set local true)
+      (try
+        (drain-loop bulkhead)
+        (finally
+          (.remove local))))))
 
 (defn- enqueue-task
   "Offer a task on the bulkhead queue and dispatch the dispatcher. When
@@ -345,7 +344,7 @@
                  max-permits
                  max-queue
                  timeout
-                 (AtomicBoolean. false)))
+                 (ThreadLocal.)))
 
     (:sync :semaphore)
     (let [max-queue   (or queue Integer/MAX_VALUE)

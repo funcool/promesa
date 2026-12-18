@@ -163,6 +163,11 @@
             (recur (inc n))))
         (t/is (= 1 (:queue (pbh/get-stats instance))))
         (.cancel fut true)
+        (loop [n 0]
+          (when (and (< n 200) (not (.isDone fut)))
+            (px/sleep 10)
+            (recur (inc n))))
+        (t/is (.isDone fut))
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
         (px/sleep 300)
@@ -302,13 +307,38 @@
                                                       :done))))))]
         (.countDown release)
         (t/is (= :blocker (deref (deref blocker 5000 ::timeout) 5000 ::timeout)))
-        (doseq [r results]
-          (t/is (= :done (deref r 5000 ::timeout))))
+        (t/is (= 6000 (count (deref (p/all results) 10000 ::timeout))))
         (t/is (= 6000 @counter))
         (t/is (= 1 (:permits (pbh/get-stats instance))))
         (t/is (= 0 (:queue (pbh/get-stats instance)))))
       (finally
         (.countDown release)))))
+
+(t/deftest bulkhead-second-thread-dispatches-while-first-blocked
+  (let [instance (pbh/create {:permits 2 :queue 10 :type :executor
+                               :executor (px/current-thread-executor)})
+        started  (java.util.concurrent.CountDownLatch. 1)
+        release  (java.util.concurrent.CountDownLatch. 1)
+        blocker  (future (px/submit instance (fn []
+                                               (.countDown started)
+                                               (.await release)
+                                               :blocker)))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (t/is (= :second (deref (px/submit instance (constantly :second)) 2000 ::timeout)))
+      (.countDown release)
+      (t/is (= :blocker (deref (deref blocker 5000 ::timeout) 5000 ::timeout)))
+      (t/is (= 2 (:permits (pbh/get-stats instance))))
+      (finally
+        (.countDown release)))))
+
+(t/deftest bulkhead-nested-invoke-uses-free-permit
+  (let [instance (pbh/create {:permits 2 :queue 10 :type :executor
+                               :executor (px/current-thread-executor)})]
+    (t/is (= :inner (px/invoke instance
+                               (fn [] (px/invoke instance (fn [] :inner) 2000))
+                               2000)))
+    (t/is (= 2 (:permits (pbh/get-stats instance))))))
 
 (t/deftest bulkhead-inline-executor-body-throw-keeps-permit
   (let [instance (pbh/create {:permits 1 :queue 2 :type :executor

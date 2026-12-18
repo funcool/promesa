@@ -210,8 +210,8 @@
                channels)
          (join-cause cause))))
 
-(defn- alts*
-  [ports {:keys [priority]}]
+(defn- alts*-internal
+  [ports {:keys [priority]} failure]
   (let [ret     (p/deferred)
         lock    (channel/promise->handler ret)
         ports   (if priority ports (shuffle ports))
@@ -231,7 +231,9 @@
                            (f [val port]))
                           ([val cause]
                            (if cause
-                             (f nil cause)
+                             (do (when failure
+                                   (reset! failure {:port port :cause cause}))
+                                 (f nil cause))
                              (f [val port] nil))))))))]
     (loop [ports (seq ports)]
       (when-let [port (first ports)]
@@ -241,6 +243,10 @@
           (pt/-take port (handler port)))
         (recur (rest ports))))
     ret))
+
+(defn- alts*
+  [ports opts]
+  (alts*-internal ports opts nil))
 
 (defn alts
   "Completes at most one of several operations on channel. Receives a
@@ -388,18 +394,24 @@
   ([from to] (pipe from to true))
   ([from to close?]
    #?(:clj
-      (go-loop []
-        (let [outcome (try
-                        (let [v (take! from)]
-                          (if (nil? v)
-                            {:done true}
-                            {:put (put! to v)}))
-                        (catch Throwable cause
-                          {:error (channel-cause [from] cause)}))]
-          (cond
-            (:error outcome) (when close? (pt/-close to (:error outcome)))
-            (:done outcome) (when close? (pt/-close to))
-            (:put outcome) (recur))))
+       (go-loop []
+         (let [read-outcome (try {:v (take! from)}
+                                 (catch Throwable cause {:error (channel-cause [from] cause)}))
+               outcome      (cond
+                              (:error read-outcome) read-outcome
+                              (nil? (:v read-outcome)) {:done true}
+                               :else (let [stage (try {:promise (put to (:v read-outcome))}
+                                                        (catch Throwable cause {:error cause}))]
+                                         (if (:error stage)
+                                           stage
+                                           (try
+                                             (p/join (:promise stage))
+                                             {:put true}
+                                             (catch Throwable cause {:error (join-cause cause)})))))]
+           (cond
+             (:error outcome) (when close? (pt/-close to (:error outcome)))
+             (:done outcome) (when close? (pt/-close to))
+             (:put outcome) (recur))))
 
       :cljs
       (let [loop-p (p/loop []
@@ -441,14 +453,20 @@
                                 {:error cause}))]
                         (if (:error stage)
                           stage
-                          (try
-                            (if (and (:coll stage) (put! ch (:head stage)))
-                              (try {:next (next (:coll stage))}
-                                   (catch Throwable cause
-                                     {:error cause}))
-                              {:done true})
-                            (catch Throwable cause
-                              {:error (join-cause cause)}))))]
+                          (if-not (:coll stage)
+                            {:done true}
+                            (let [put-stage (try {:promise (put ch (:head stage))}
+                                                 (catch Throwable cause {:error cause}))]
+                              (if (:error put-stage)
+                                put-stage
+                                (try
+                                  (if (p/join (:promise put-stage))
+                                    (try {:next (next (:coll stage))}
+                                         (catch Throwable cause
+                                           {:error cause}))
+                                    {:done true})
+                                  (catch Throwable cause
+                                    {:error (join-cause cause)})))))))]
           (cond
             (:error outcome) (do (when close? (close ch (:error outcome)))
                                  (throw (:error outcome)))
@@ -516,19 +534,22 @@
      #?(:clj
         (go-loop []
           (let [outcome (try
-                          (let [v (take! ch)]
-                            (if (nil? v)
-                              {:done true}
-                              (do
-                                (p/join
-                                 (p/wait-all* (for [ch (keys @state)]
-                                                (->> (put ch v)
-                                                     (p/fnly (fn [v _]
-                                                               (when-not v
-                                                                 (pt/-untap mx ch))))))))
-                                {:next true})))
+                          (let [read-outcome (try {:v (take! ch)}
+                                                  (catch Throwable cause {:error (channel-cause [ch] cause)}))]
+                            (if (:error read-outcome)
+                              read-outcome
+                              (if (nil? (:v read-outcome))
+                                {:done true}
+                                (do
+                                  (p/join
+                                   (p/wait-all* (for [ch (keys @state)]
+                                                  (->> (put ch (:v read-outcome))
+                                                       (p/fnly (fn [v _]
+                                                                 (when-not v
+                                                                   (pt/-untap mx ch))))))))
+                                  {:next true}))))
                           (catch Throwable cause
-                            {:error (channel-cause [ch] cause)}))]
+                            {:error (join-cause cause)}))]
             (cond
               (:error outcome) (->> @state
                                     (filter (comp true? peek))
@@ -722,17 +743,23 @@
   [chs & {:as opts}]
   (let [out (chan opts)]
     (go-loop [cs (vec chs)]
-      (let [outcome (try
+      (let [failure (atom nil)
+            outcome (try
                       (if (pos? (count cs))
-                        (let [[v c] (alts! cs)]
+                        (let [[v c] (p/join (alts*-internal cs {} failure))]
                           (if (nil? v)
                             {:next (filterv #(not= c %) cs)}
-                            (do
-                              (put! out v)
-                              {:next cs})))
+                            (let [stage (try {:promise (put out v)}
+                                             (catch Throwable cause {:error cause}))]
+                              (if (:error stage)
+                                stage
+                                (try
+                                  (p/join (:promise stage))
+                                  {:next cs}
+                                  (catch Throwable cause {:error (join-cause cause)}))))))
                         {:done true})
                       (catch Throwable cause
-                        {:error (channel-cause cs cause)}))]
+                        {:error (or (:cause @failure) (join-cause cause))}))]
         (cond
           (:error outcome) (close out (:error outcome))
           (:done outcome) (close out)

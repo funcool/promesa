@@ -515,6 +515,67 @@
            (t/is (identical? cause thrown))
            (t/is (sp/closed? ch2)))))))
 
+#?(:clj
+   (t/deftest onto-chan-put-failure-keeps-identity
+     (doseq [[sync? close?] [[true true] [false false]]]
+       (let [ee            (java.util.concurrent.ExecutionException. (ex-info "put-inner" {}))
+             closed-cause  (atom nil)
+             closed-flag   (atom false)
+             port          (reify
+                             pt/IWriteChannel
+                             (-put [_ _val handler]
+                               (if sync?
+                                 (throw ee)
+                                 (do (when-let [f (pt/-commit handler)]
+                                       (f false ee))
+                                     nil)))
+                             pt/ICloseable
+                             (-closed? [_] @closed-flag)
+                             (-close [_] (reset! closed-flag true))
+                             (-close [_ cause]
+                               (reset! closed-flag true)
+                               (reset! closed-cause cause)))
+             rs            (sp/onto-chan port [:x] close?)]
+         (t/is (identical? ee (ex-cause (p/await rs 2000 ::timeout))))
+         (if close?
+           (t/is (identical? ee @closed-cause))
+           (t/is (false? @closed-flag)))))))
+
+#?(:clj
+   (t/deftest merge-propagates-observed-source-cause
+     (let [a       (sp/chan :buf 2)
+           b       (sp/chan :buf 2)
+           out     (sp/merge [a b])
+           cause-b (ex-info "b-boom" {:code 9})]
+       (sp/close b cause-b)
+       (px/sleep 300)
+       (let [thrown (try (sp/poll out)
+                         (catch clojure.lang.ExceptionInfo e e))]
+         (t/is (identical? cause-b thrown)))
+       (t/is (sp/closed? out))
+       (sp/close a (ex-info "late-a" {})))))
+
+#?(:clj
+   (t/deftest pipe-write-failure-is-not-replaced-by-source-cause
+     (let [ee            (java.util.concurrent.ExecutionException. (ex-info "write-inner" {}))
+           closed-cause  (atom nil)
+           closed-flag   (atom false)
+           dest          (reify
+                           pt/IWriteChannel
+                           (-put [_ _val _handler] (throw ee))
+                           pt/ICloseable
+                           (-closed? [_] @closed-flag)
+                           (-close [_] (reset! closed-flag true))
+                           (-close [_ cause]
+                             (reset! closed-flag true)
+                             (reset! closed-cause cause)))
+           src           (sp/chan :buf 2)]
+       (sp/pipe src dest)
+       (sp/offer src :a)
+       (sp/close src (ex-info "source-boom" {}))
+       (px/sleep 300)
+       (t/is (identical? ee @closed-cause)))))
+
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]
     #?(:clj
