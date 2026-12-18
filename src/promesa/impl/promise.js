@@ -59,7 +59,7 @@ goog.scope(function() {
         type: RESOLVE_TYPE_FLATTEN,
         resolve: resolve ?? defaultResolveMapHandler,
         reject: reject ?? defaultRejectHandler,
-        complete: completeDeferredFn(deferred),
+        deferred: deferred,
         // metadata: {
         //   origin: goog.getUid(this),
         //   dest: goog.getUid(deferred)
@@ -103,7 +103,7 @@ goog.scope(function() {
         type: RESOLVE_TYPE_MAP,
         resolve: resolve ?? defaultResolveMapHandler,
         reject: reject ?? defaultRejectHandler,
-        complete: completeDeferredFn(deferred),
+        deferred: deferred,
         // metadata: {
         //   origin: goog.getUid(this),
         //   dest: goog.getUid(deferred)
@@ -128,7 +128,7 @@ goog.scope(function() {
         type: RESOLVE_TYPE_BIND,
         resolve: resolve ?? defaultResolveBindHandler,
         reject: reject ?? defaultRejectHandler,
-        complete: completeDeferredFn(deferred),
+        deferred: deferred,
         // metadata: {
         //   origin: goog.getUid(this),
         //   dest: goog.getUid(deferred)
@@ -251,10 +251,14 @@ goog.scope(function() {
   }
 
   function isThenable (o) {
-    if (goog.isObject(o)) {
-      const thenFn = o.then;
-      return isFunction(thenFn);
-    } else {
+    try {
+      if (goog.isObject(o)) {
+        const thenFn = o.then;
+        return isFunction(thenFn);
+      } else {
+        return false;
+      }
+    } catch (e) {
       return false;
     }
   }
@@ -271,14 +275,66 @@ goog.scope(function() {
     return v instanceof PromiseImpl;
   }
 
-  function completeDeferredFn(deferred) {
-    return (value, cause) => {
-      if (cause) {
-        deferred.reject(cause);
+  // Settle a task by its known state, never by the truthiness of the
+  // value/cause pair: falsy rejection reasons (nil, false, 0, "")
+  // must reject, not resolve. Internal tasks carry their deferred;
+  // public `handle` tasks keep the (value, cause) callback contract.
+  function settleTask(task, state, value) {
+    if (task.deferred) {
+      if (state === REJECTED) {
+        task.deferred.reject(value);
       } else {
-        deferred.resolve(value);
+        task.deferred.resolve(value);
+      }
+    } else if (task.complete !== undefined) {
+      if (state === REJECTED) {
+        task.complete(null, value);
+      } else {
+        task.complete(value, null);
+      }
+    }
+  }
+
+  // Assimilate a thenable, guarding the `then` getter and call: a
+  // throwing getter or `then` settles through the rejected callback
+  // instead of escaping the drain or hanging. First settlement wins.
+  // Returns false when the value is not a thenable at all.
+  function assimilateThenable(value, onResolved, onRejected) {
+    if (!goog.isObject(value)) {
+      return false;
+    }
+    let thenFn;
+    try {
+      thenFn = value.then;
+    } catch (e) {
+      onRejected(e);
+      return true;
+    }
+    if (!isFunction(thenFn)) {
+      return false;
+    }
+    let settled = false;
+    const resolveCb = (v) => {
+      if (!settled) {
+        settled = true;
+        onResolved(v);
       }
     };
+    const rejectCb = (c) => {
+      if (!settled) {
+        settled = true;
+        onRejected(c);
+      }
+    };
+    try {
+      thenFn.call(value, resolveCb, rejectCb);
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        onRejected(e);
+      }
+    }
+    return true;
   }
 
   function process(p) {
@@ -349,52 +405,40 @@ goog.scope(function() {
   }
 
   function resolveTask(task, state, value) {
-    if (task.complete === undefined) return;
+    if (task.deferred === undefined && task.complete === undefined) return;
 
     if (task.type === RESOLVE_TYPE_MAP) {
-      if (state === REJECTED) {
-        task.complete(null, value);
-      } else {
-        task.complete(value, null);
-      }
+      settleTask(task, state, value);
     } else if (task.type === RESOLVE_TYPE_FLATTEN) {
       if (isPromiseImpl(value)) {
-        value.handle((v, c) => {
-          if (c) {
-            resolveTask(task, REJECTED, c);
-          } else {
-            resolveTask(task, RESOLVED, v);
-          }
+        const inner = value;
+        inner.handle((v, c) => {
+          const innerState = inner[STATE];
+          resolveTask(task, innerState, innerState === REJECTED ? c : v);
         });
-      } else if (isThenable(value)) {
-        value.then((v) => {
-          resolveTask(task, RESOLVED, v);
-        }, (c) => {
-          resolveTask(task, REJECTED, c);
-        });
+      } else if (assimilateThenable(value,
+                                     (v) => resolveTask(task, RESOLVED, v),
+                                     (c) => resolveTask(task, REJECTED, c))) {
+        // Thenable assimilation owns the settlement.
       } else {
-        if (state === REJECTED) {
-          task.complete(null, value);
-        } else {
-          task.complete(value, null);
-        }
+        settleTask(task, state, value);
       }
     } else if (task.type === RESOLVE_TYPE_BIND) {
       if (isPromiseImpl(value)) {
-        value.handle((v, c) => {
-          task.complete(v, c);
+        const inner = value;
+        inner.handle((v, c) => {
+          const innerState = inner[STATE];
+          settleTask(task, innerState, innerState === REJECTED ? c : v);
         });
-      } else if (isThenable(value)) {
-        value.then((v) => {
-          task.complete(v, null);
-        }, (c) => {
-          task.complete(null, c);
-        });
+      } else if (assimilateThenable(value,
+                                    (v) => settleTask(task, RESOLVED, v),
+                                    (c) => settleTask(task, REJECTED, c))) {
+        // Thenable assimilation owns the settlement.
       } else {
-        task.complete(null, new TypeError("expected thenable"));
+        settleTask(task, REJECTED, new TypeError("expected thenable"));
       }
     } else {
-      task.complete(null, new TypeError("internal: invalid resolve type"));
+      settleTask(task, REJECTED, new TypeError("internal: invalid resolve type"));
     }
   }
 
@@ -484,16 +528,14 @@ goog.scope(function() {
     }, self.resolved([]));
   };
 
-  self.create = function coerce (promise) {
+  self.create = function create (promise) {
     if (promise instanceof PromiseImpl) {
       return promise;
-    } else if (isThenable(promise)) {
-      const deferred = self.deferred();
-      promise.then((v) => {
-        deferred.resolve(v);
-      }, (c) => {
-        deferred.reject(c);
-      });
+    }
+    const deferred = self.deferred();
+    if (assimilateThenable(promise,
+                           (v) => deferred.resolve(v),
+                           (c) => deferred.reject(c))) {
       return deferred;
     } else if (promise instanceof Error) {
       return self.rejected(promise);
@@ -505,13 +547,11 @@ goog.scope(function() {
   self.coerce = function coerce (promise) {
     if (promise instanceof PromiseImpl) {
       return promise;
-    } else if (isThenable(promise)) {
-      const deferred = self.deferred();
-      promise.then((v) => {
-        deferred.resolve(v);
-      }, (c) => {
-        deferred.reject(c);
-      });
+    }
+    const deferred = self.deferred();
+    if (assimilateThenable(promise,
+                           (v) => deferred.resolve(v),
+                           (c) => deferred.reject(c))) {
       return deferred;
     } else {
       return self.resolved(promise);
@@ -522,8 +562,9 @@ goog.scope(function() {
     const deferred = self.deferred();
 
     promises.forEach((p) => {
-      self.coerce(p).handle((v, c) => {
-        if (c) {
+      const coerced = self.coerce(p);
+      coerced.handle((v, c) => {
+        if (coerced[STATE] === REJECTED) {
           deferred.reject(c);
         } else {
           deferred.resolve(v);

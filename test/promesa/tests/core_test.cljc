@@ -1040,6 +1040,55 @@
                         (done))))))))
 
 #?(:cljs
+   (t/deftest falsy-rejection-and-throw-propagate
+     (t/async done
+       (let [a (->> (p/rejected 0) (p/fmap inc))
+             b (-> (p/rejected nil) (p/then inc))
+             c (->> (p/rejected false) (p/mcat #(p/resolved (inc %))))
+             d (p/race [(p/rejected "") (p/deferred)])
+             e (-> (p/resolved 1) (p/then (fn [_] (throw nil))))
+             f (->> (p/resolved 1) (p/fmap (fn [_] (throw 0))))]
+         (->> (p/wait-all a b c d e f)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? a))
+                        (t/is (= 0 (p/extract a)))
+                        (t/is (p/rejected? b))
+                        (t/is (nil? (p/extract b)))
+                        (t/is (p/rejected? c))
+                        (t/is (= false (p/extract c)))
+                        (t/is (p/rejected? d))
+                        (t/is (= "" (p/extract d)))
+                        (t/is (p/rejected? e))
+                        (t/is (nil? (p/extract e)))
+                        (t/is (p/rejected? f))
+                        (t/is (= 0 (p/extract f)))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest evil-thenable-assimilation
+     (t/async done
+       (let [evil-then (js* "({then: function (_res, _rej) { throw new Error('evil-then'); }})")
+             evil-getter (js* "Object.defineProperty({}, 'then', {get: function () { throw new Error('evil-getter'); }})")
+             double (js* "({then: function (res, rej) { res(1); rej(new Error('late')); res(2); }})")
+             a (-> (p/resolved 1) (p/then (fn [_] evil-then)))
+             b (impl/coerce evil-getter)
+             c (-> (p/resolved 1) (p/then (fn [_] double)))
+             d (impl/coerce evil-then)]
+         (->> (p/wait-all a b c d)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? a))
+                        (t/is (= "evil-then" (ex-message (p/extract a))))
+                        (t/is (p/rejected? b))
+                        (t/is (= "evil-getter" (ex-message (p/extract b))))
+                        (t/is (p/resolved? c))
+                        (t/is (= 1 (p/extract c)))
+                        (t/is (p/rejected? d))
+                        (t/is (= "evil-then" (ex-message (p/extract d))))
+                        (done))))
+         nil))))
+
+#?(:cljs
    (t/deftest do-expr-with-catch
      (t/async done
        (->> (p/do (throw (ex-info "test" {})))
