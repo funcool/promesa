@@ -12,17 +12,15 @@
   matching JVM `whenComplete` semantics; the JS `.finally` method also
   returns a derived promise following standard semantics instead of
   returning the original promise and swallowing callback throws
-- **Breaking change:** `invoke` on the synchronous (`:sync`/`:semaphore`)
-  bulkhead now runs the task as a `FutureTask` on the resolved executor
-  (new `:executor` option on `create`, default executor when omitted):
-  the invoke duration bounds execution and interrupts the task, and task
-  failures surface as `ExecutionException` instead of the raw exception.
-  Code that catches raw task exceptions from sync bulkhead `invoke`
-  (including `invoke!` consumers) needs to unwrap `ExecutionException`;
-  plain `ThreadLocal` context no longer carries to the task, dynamic
-  vars still do via `wrap-bindings`. `submit`/`execute` keep running on
-  the caller thread, and the configured `:timeout` still bounds
-  semaphore acquisition inside the worker
+- The synchronous (`:sync`/`:semaphore`) bulkhead type is
+  soft-deprecated: it remains available with its historical
+  caller-thread semantics for all entry points (`submit`, `execute`,
+  and `invoke`; the invoke duration bounds semaphore acquisition,
+  not execution), but it is no longer presented as a recommended
+  implementation. New code should use the `:async` bulkhead for
+  queued pooled execution, or the `promesa.exec.semaphore`
+  primitives for caller-thread gates
+
 - **Breaking change (ClojureScript):** `promesa.core/all` now rejects
   when an element is a bare `Error`/`ex-info` value, matching JVM `all`
   and `race`, instead of resolving it as a plain value

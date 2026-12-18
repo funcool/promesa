@@ -7,21 +7,13 @@ This [SO answer][0] explains the concept very well.
 
 ## Getting Started
 
-There are two different implementations: `:sync` and `:async`.
-
-- `:async` (or `:executor`) - runs the task in an executor.
-- `:sync` (or `:semaphore`) - runs the task in the current thread
-  for `submit`/`execute`; `invoke` runs it on the resolved executor
-  as a `FutureTask`.
-
-Independently of the implementation, the bulkhead works in this whay:
+The bulkhead runs tasks in an executor (`:async`, alias `:executor`)
+behind a permits semaphore and an internal queue:
 
 - Checks if concurrency limit is not reached, if not, proceed to
-  execute the function in the underlying executor (on in the same
-  thread).
+  execute the function in the underlying executor.
 - If concurrency limit is reached, it queues the execution until other
-  tasks are finished (using queue in `async` or just blocking the
-  current thrad in case of `sync`).
+  tasks are finished.
 - If queue limit is reached, return a rejection.
 
 So let's start with some examples:
@@ -41,43 +33,34 @@ So let's start with some examples:
 ```
 
 At first glance, this seems like an executor instance because it
-resembles the same API (aka `px/submit` call, with the particularity
-that the `sync` or `semaphore` based bulkhead implementation executes
-the task in the current thread, blocking the call on the submit).
+resembles the same API (aka `px/submit` call).
 
 Additionally to the executor interface, it also implemens the new
-`IInvokable` protocol, so you can execute a synchronous call
-(independently of the final bulkhead implementation) thanks to the
-`px/invoke` helper. On both implementations `invoke` runs the task
-on the resolved executor and waits for it: the invoke duration
-bounds execution (interrupting the task on timeout), and task
-failures surface as `ExecutionException`. On the `sync` bulkhead
-the permit gate is acquired inside the worker, so the configured
-`:timeout` still bounds semaphore acquisition there.
-
-NOTE: The `:sync` bulkhead works fine with JVM virtual threads.
+`IInvokable` protocol, so you can execute a synchronous call thanks
+to the `px/invoke` helper: `invoke` runs the task on the resolved
+executor and waits for it, the invoke duration bounds execution
+(interrupting the task on timeout), and task failures surface as
+`ExecutionException`.
 
 
 ## Available options
 
 The `create` function accept the following parameters and its defaults:
 
-- `:type`: can be `:sync` or `:async`
-- `:executor`: executor used to run tasks (async type) and to run
-  `invoke` (sync type); if not provided the default one is used
+- `:type`: can be `:async`
+- `:executor`: executor used to run tasks; if not provided the
+  default one is used
 - `:permits`: the max permits (concurrent jobs) allowed (defaults to 1)
 - `:queue`: the max queued jobs allowed (defaults to
   Integer/MAX_VALUE), when maximum queue is reached, the task
   submision will be rejected
 - `:timeout`: maximum time to wait synchronously to enqueue the task
-  (on async it measn time to put the task to the internal queue and on
-  sync means tiem to wait to aquire the semaphore, if not specified
-  and the max-queue is reached, an exception will be raised that queue
-  is full).
+  (time to put the task to the internal queue; if not specified and
+  the max-queue is reached, an exception will be raised that queue
+  is full)
 
-For backward compatibility we still preserve the old types:
+For backward compatibility we still preserve the old type alias:
 
 - `:executor` alias for `:async`
-- `:semaphore` alias for `:sync`
 
 [0]: https://stackoverflow.com/questions/30391809/what-is-bulkhead-pattern-used-by-hystrix

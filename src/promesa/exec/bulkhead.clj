@@ -244,8 +244,7 @@
                               ^AtomicInteger counter
                               max-permits
                               max-queue
-                              timeout
-                              ^Executor executor]
+                              timeout]
   cp/Datafiable
   (datafy [_]
     {:permits (.availablePermits semaphore)
@@ -256,50 +255,16 @@
   pt/IInvoke
 
   (-invoke [this f]
-    (let [wrapped (px/wrap-bindings f)
-          task    (FutureTask. ^Callable (pu/->Callable
-                                          (fn []
-                                            (if (psm/acquire semaphore :permits 1 :timeout timeout)
-                                              (try (wrapped)
-                                                   (finally
-                                                     (psm/release semaphore :permits 1)))
-                                              (let [props {:type :bulkhead-error
-                                                           :code :capacity-limit-reached
-                                                           :timeout timeout}]
-                                                (throw (ex-info "bulkhead: timeout" props)))))))]
-      (px/execute-future-task executor task)
-      (try
-        (.get task)
-        (catch InterruptedException cause
-          (.cancel task true)
-          (.interrupt (Thread/currentThread))
-          (throw cause)))))
+    (let [result (volatile! nil)
+          f'     (fn [] (vreset! result (f)))]
+      (.execute ^Executor this
+                ^Runnable f')
+      (deref result)))
 
   (-invoke [this f ms-or-duration]
-    (let [timeout-ms (if (instance? Duration ms-or-duration)
-                       (.toMillis ^Duration ms-or-duration)
-                       (long ms-or-duration))
-          wrapped (px/wrap-bindings f)
-          task    (FutureTask. ^Callable (pu/->Callable
-                                          (fn []
-                                            (if (psm/acquire semaphore :permits 1 :timeout timeout)
-                                              (try (wrapped)
-                                                   (finally
-                                                     (psm/release semaphore :permits 1)))
-                                              (let [props {:type :bulkhead-error
-                                                           :code :capacity-limit-reached
-                                                           :timeout timeout}]
-                                                (throw (ex-info "bulkhead: timeout" props)))))))]
-      (px/execute-future-task executor task)
-      (try
-        (.get task ^long timeout-ms TimeUnit/MILLISECONDS)
-        (catch java.util.concurrent.TimeoutException cause
-          (.cancel task true)
-          (throw cause))
-        (catch InterruptedException cause
-          (.cancel task true)
-          (.interrupt (Thread/currentThread))
-          (throw cause)))))
+    (-> this
+        (assoc :timeout ms-or-duration)
+        (pt/-invoke f)))
 
   Executor
   (execute [this f]
@@ -333,11 +298,12 @@
 (defn create
   "Create a bulkhead. The :async/:executor type runs tasks on the
   resolved :executor (or the default executor) behind the permit
-  semaphore and its internal queue. The :sync/:semaphore type gates
-  submit/execute on the caller thread; its invoke runs on the resolved
-  executor (or the default) with FutureTask timeout semantics, while
-  the configured :timeout bounds semaphore acquisition inside the
-  worker."
+  semaphore and its internal queue. The :sync/:semaphore type is
+  soft-deprecated: it remains available with its historical
+  caller-thread semantics for submit, execute, and invoke (the invoke
+  duration bounds semaphore acquisition, not execution), but new code
+  should use the :async type, or the promesa.exec.semaphore primitives
+  for caller-thread gates."
   [& {:keys [type permits queue timeout] :as params}]
   (case type
     (:async :executor)
@@ -354,8 +320,7 @@
                  timeout))
 
     (:sync :semaphore)
-    (let [executor    (px/resolve-executor (:executor params))
-          max-queue   (or queue Integer/MAX_VALUE)
+    (let [max-queue   (or queue Integer/MAX_VALUE)
           max-permits (or permits 1)
           counter     (AtomicInteger. (int (- max-permits)))
           semaphore   (Semaphore. (int max-permits))]
@@ -363,8 +328,7 @@
                           counter
                           max-permits
                           max-queue
-                          timeout
-                          executor))))
+                          timeout))))
 
 (defn get-stats
   [instance]

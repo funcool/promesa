@@ -185,51 +185,6 @@
         (.countDown release)
         (.shutdown pool)))))
 
-(t/deftest sync-bulkhead-invoke-timeout-interrupts-task
-  (let [instance    (pbh/create {:permits 1 :queue 2 :type :semaphore
-                                 :executor (px/cached-executor)})
-        started     (java.util.concurrent.CountDownLatch. 1)
-        interrupted (java.util.concurrent.CountDownLatch. 1)
-        release     (java.util.concurrent.CountDownLatch. 1)]
-    (try
-      (try
-        (px/invoke instance
-                   (fn []
-                     (.countDown started)
-                     (try
-                       (.await release)
-                       (catch InterruptedException _
-                         (.countDown interrupted))))
-                   200)
-        (t/is false "invoke should have thrown a timeout")
-        (catch java.util.concurrent.TimeoutException _
-          (t/is (zero? (.getCount started)) "task should have started")
-          (t/is (.await interrupted 2 java.util.concurrent.TimeUnit/SECONDS)
-                "running task should have been interrupted on timeout")))
-      (t/is (= 42 (px/invoke instance (constantly 42) 2000)))
-      (finally
-        (.countDown release)))))
-
-(t/deftest sync-bulkhead-invoke-wraps-task-exception
-  (let [instance (pbh/create {:permits 1 :queue 2 :type :semaphore
-                              :executor (px/cached-executor)})
-        cause    (try
-                   (px/invoke instance (fn [] (throw (ex-info "sync-boom" {}))))
-                   (catch java.util.concurrent.ExecutionException e e))]
-    (t/is (instance? java.util.concurrent.ExecutionException cause))
-    (t/is (= "sync-boom" (ex-message (ex-cause cause))))))
-
-(t/deftest sync-bulkhead-invoke-propagates-dispatch-rejection
-  (let [rejecting (reify java.util.concurrent.Executor
-                    (execute [_ _runnable]
-                      (throw (java.util.concurrent.RejectedExecutionException. "nope"))))
-        instance  (pbh/create {:permits 1 :queue 2 :type :semaphore :executor rejecting})
-        cause     (try
-                    (px/invoke instance (constantly 42))
-                    (catch java.util.concurrent.ExecutionException e e))]
-    (t/is (instance? java.util.concurrent.ExecutionException cause))
-    (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause cause)))))
-
 (t/deftest sync-bulkhead-invoke-acquire-timeout
   (let [instance  (pbh/create {:permits 1 :queue 2 :type :semaphore :timeout 100
                                :executor (px/cached-executor)})
@@ -237,15 +192,32 @@
     (.acquire ^java.util.concurrent.Semaphore semaphore)
     (try
       (let [cause (try
-                    (px/invoke instance (constantly 42) 2000)
-                    (catch java.util.concurrent.ExecutionException e e))
-            data  (ex-data (ex-cause cause))]
-        (t/is (instance? java.util.concurrent.ExecutionException cause))
+                    (px/invoke instance (constantly 42) 100)
+                    (catch clojure.lang.ExceptionInfo e e))
+            data  (ex-data cause)]
+        (t/is (instance? clojure.lang.ExceptionInfo cause))
         (t/is (= :bulkhead-error (:type data)))
         (t/is (= :capacity-limit-reached (:code data))))
       (finally
         (.release ^java.util.concurrent.Semaphore semaphore)))
     (t/is (= 42 (px/invoke instance (constantly 42) 2000)))))
+
+(t/deftest sync-bulkhead-invoke-runs-on-caller-thread
+  (let [rejecting (reify java.util.concurrent.Executor
+                    (execute [_ _runnable]
+                      (throw (java.util.concurrent.RejectedExecutionException. "nope"))))
+        instance  (pbh/create {:permits 1 :queue 2 :type :semaphore :executor rejecting})]
+    (t/is (identical? (Thread/currentThread)
+                      (px/invoke instance (fn [] (Thread/currentThread)))))
+    (t/is (= 42 (px/invoke instance (constantly 42))))))
+
+(t/deftest sync-bulkhead-invoke-throws-raw-task-exception
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :semaphore})
+        cause    (try
+                   (px/invoke instance (fn [] (throw (ex-info "sync-boom" {}))))
+                   (catch clojure.lang.ExceptionInfo e e))]
+    (t/is (instance? clojure.lang.ExceptionInfo cause))
+    (t/is (= "sync-boom" (ex-message cause)))))
 
 (t/deftest bulkhead-predicate
   (t/is (true? (pbh/bulkhead? (pbh/create {:type :executor}))))
