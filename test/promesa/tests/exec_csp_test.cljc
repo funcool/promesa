@@ -363,6 +363,29 @@
                         (t/is (sp/closed? ch))
                         (done))))))))
 
+#?(:clj
+   (defn- task-signaling-executor
+     "An executor delegating to the cached executor that counts
+     down `done` when each submitted task finishes. Used to observe
+     task completion rather than thread death, which pooled threads
+     (the fallback where virtual threads are unavailable) do not
+     provide."
+     [done]
+     (let [delegate (px/resolve-executor :cached)
+           finish   (fn [f]
+                      (fn []
+                        (try (f)
+                             (finally (.countDown done)))))]
+       (reify
+         pt/IExecutor
+         (-exec! [_ f]
+           (px/exec delegate (finish f))
+           nil)
+         (-run! [_ f]
+           (px/run delegate (finish f)))
+         (-submit! [_ f]
+           (px/submit delegate (finish f)))))))
+
 (defn- innermost-cause
   [e]
   #?(:clj (loop [e e]
@@ -690,9 +713,17 @@
      (doseq [close? [true false]]
        (let [started      (java.util.concurrent.CountDownLatch. 1)
              closed-latch (java.util.concurrent.CountDownLatch. 1)
+             task-done    (java.util.concurrent.CountDownLatch. 1)
              closed-cause (atom nil)
              closed-flag  (atom false)
              put-thread   (atom nil)
+             ;; Signal completion of the loop task itself, not the
+             ;; death of its thread: on executors that reuse threads
+             ;; (the :cached fallback used where virtual threads are
+             ;; unavailable) the thread stays alive after the task
+             ;; ends.
+             signaling-executor
+             (task-signaling-executor task-done)
              dest         (reify
                             pt/IWriteChannel
                             (-put [_ _val _handler]
@@ -709,18 +740,15 @@
                               (reset! closed-cause cause)
                               (.countDown closed-latch)))
              src          (sp/chan :buf 2)]
-         (sp/pipe src dest close?)
+         (binding [sp/*executor* signaling-executor]
+           (sp/pipe src dest close?))
          (sp/offer src :a)
          (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
          (.interrupt ^Thread @put-thread)
          (if close?
            (do (t/is (.await closed-latch 2 java.util.concurrent.TimeUnit/SECONDS))
                (t/is (instance? InterruptedException @closed-cause)))
-           (do (loop [n 0]
-                 (when (and (< n 200) (.isAlive ^Thread @put-thread))
-                   (px/sleep 10)
-                   (recur (inc n))))
-               (t/is (false? (.isAlive ^Thread @put-thread)))
+           (do (t/is (.await task-done 2 java.util.concurrent.TimeUnit/SECONDS))
                (t/is (false? @closed-flag))))))))
 
 (t/deftest operations-with-mult

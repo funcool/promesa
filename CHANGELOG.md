@@ -78,10 +78,11 @@
   and cancelling a timeout `put`/`take` cancels the operation again
   on ClojureScript
 - Fix interrupting a thread blocked waiting for a CSP `put` outcome
-  (`pipe`, `onto-chan`, and `merge` on the JVM) escaping the loop
-  without closing the destination; the interruption is now captured
-  as the put outcome and closes the destination with it when
-  `close?` is true
+  in `pipe` and `onto-chan` on the JVM escaping the loop without
+  closing the destination; the interruption is now captured as the
+  put outcome and closes the destination with it when `close?` is
+  true (`merge` shares the capture but already closed its output
+  with the wait failure)
 - Fix the async bulkhead permanently losing a permit (starving all
   later tasks) when the underlying executor rejected a queued task:
   the affected `submit` promise now rejects with the executor
