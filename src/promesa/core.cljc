@@ -81,9 +81,22 @@
                                              #(pt/-reject! d %))
                                           (catch #?(:clj Throwable :cljs :default) e
                                             (pt/-reject! d e)))))]
-     (pt/-fnly run-p (fn [_ _]
+     (pt/-hmap run-p (fn [_ cause]
                        (when (pt/-rejected? run-p)
-                         (pt/-reject! d (pt/-extract run-p)))))
+                         (pt/-reject! d #?(:clj (cond
+                                                 (instance? java.util.concurrent.CancellationException cause)
+                                                 cause
+
+                                                 (instance? java.util.concurrent.CompletionException cause)
+                                                 (or (.getCause ^java.util.concurrent.CompletionException cause)
+                                                     cause)
+
+                                                 (instance? java.util.concurrent.ExecutionException cause)
+                                                 (or (.getCause ^java.util.concurrent.ExecutionException cause)
+                                                     cause)
+
+                                                 :else cause)
+                                               :cljs cause)))))
      d)))
 
 (defn promise?
@@ -367,10 +380,15 @@
 
   Will print to out `:first-promise, :second-promise`.
 
-  If at least one of the promises is rejected, the resulting promise
-  will be rejected."
-  [promises]
-  (impl/all promises))
+  By default the resulting promise settles only after every element
+  has settled, on both platforms: it resolves with the element values
+  in input order, or, if at least one of the promises is rejected,
+  rejects with the cause of the first rejected element in input
+  order. Pass `:fail-fast true` to reject as soon as a rejection is
+  observed instead; a successful result still waits for every
+  element. Remaining elements are not cancelled in either mode."
+  [promises & {:keys [fail-fast] :or {fail-fast false}}]
+  (impl/all promises :fail-fast fail-fast))
 
 (defn race
   [promises]
@@ -390,12 +408,13 @@
      (create
       (fn [resolve reject]
         (c/doseq [p promises]
-          (pt/-fnly
-           (pt/-promise p)
-           (fn [v exception]
-             (pt/-lock lock)
-             (try
-               (if exception
+          (c/let [source (pt/-promise p)]
+            (pt/-hmap
+             source
+             (fn [v exception]
+               (pt/-lock lock)
+               (try
+                 (if (pt/-rejected? source)
                  (when-not (:resolved? @state)
                    (c/let [state (vswap! state (fn [state]
                                                  (c/-> state
@@ -415,7 +434,7 @@
                      #?(:clj (c/run! pt/-cancel! pending))
                      (resolve v))))
                (finally
-                 (pt/-unlock lock)))))))))))
+                 (pt/-unlock lock))))))))))))
 
 (defn wait-all*
   "Given an array of promises, return a promise that is fulfilled when
@@ -438,10 +457,9 @@
           prom     (deferred)]
     (if (pos? total)
       (c/let [counter (atom total)]
-        (c/run! #(fnly (fn [_ _]
-                         (when (= 0 (swap! counter dec))
-                           (pt/-resolve! prom nil)))
-                       %)
+        (c/run! #(pt/-hmap % (fn [_ _]
+                               (when (= 0 (swap! counter dec))
+                                 (pt/-resolve! prom nil))))
                 promises))
       (pt/-resolve! prom nil))
     prom))
@@ -679,7 +697,7 @@
       (fn [~rsv-s ~rej-s]
         (c/let [~tsym (fn ~tsym [~@names]
                         (c/let [~body-s (promesa.core/let [~@(c/mapcat (fn [nsym] [nsym nsym]) names)] ~@body)]
-                          (promesa.core/fnly
+                          (promesa.core/handle ~body-s
                            (fn [~res-s ~err-s]
                              (if (promesa.core/rejected? ~body-s)
                                (~rej-s ~err-s)
@@ -691,27 +709,26 @@
                                                      ~(if (seq names)
                                                         `(fn [] (apply ~tsym (:bindings ~res-s)))
                                                         tsym))]
-                                       (promesa.core/fnly
+                                       (promesa.core/handle ~run-s
                                         (fn [~ign-s ~err-s]
                                           (when (promesa.core/rejected? ~run-s)
-                                            (~rej-s ~err-s)))
-                                        ~run-s))
+                                            (~rej-s ~err-s)))))
                                      nil)
                                    (~rej-s (ex-info "loop recur arity mismatch"
                                                     {:expected ~(count names)
                                                      :actual (count (:bindings ~res-s))})))
                                  (~rsv-s ~res-s))))
-                           ~body-s)))]
+                            )))]
           (c/let [~run-s (promesa.exec/run
                           :vthread
                           ~(if (seq names)
                              `(fn [] (~tsym ~@fvals))
                              tsym))]
-            (promesa.core/fnly
+            (promesa.core/handle ~run-s
              (fn [~ign-s ~err-s]
                (when (promesa.core/rejected? ~run-s)
                  (~rej-s ~err-s)))
-             ~run-s))))))
+             ))))))
 )
 (defmacro recur
   [& args]
@@ -825,10 +842,14 @@
              (if (promesa.core/rejected? ~loop-sym)
                (promesa.core/let [_# (promesa.core/handle
                                       (promesa.core/promise
-                                       (try
-                                         (when-let [ret# (aget ~iterator-sym "return")]
-                                           (.call ret# ~iterator-sym))
-                                         (catch :default ret-err# ret-err#)))
+                                       (clojure.core/let [outcome# (try
+                                                             [:returned (when-let [ret# (aget ~iterator-sym "return")]
+                                                                          (.call ret# ~iterator-sym))]
+                                                             (catch :default ret-err#
+                                                               [:threw ret-err#]))]
+                                         (if (= :returned (first outcome#))
+                                           (second outcome#)
+                                           nil)))
                                       (fn [_# _#] nil))]
                  (throw ~err-sym))
                ~val-sym)))))))

@@ -506,6 +506,33 @@ time. To help with that, _promesa_ also provides the `all` helper.
               (do-something-with-results result1 result2))))
 ```
 
+By default, `p/all` waits for every promise in the collection to settle before
+settling its own result, with the same timing on the JVM and ClojureScript. If
+every promise resolves, the result is a vector with the values in collection
+order, regardless of the order in which they finished. If one or more promises
+reject, the aggregate rejects only after all of them have settled, with the
+cause of the first rejected promise in collection order.
+
+Pass `:fail-fast true` when a rejection should not wait for the remaining
+promises:
+
+```clojure
+(p/all [(do-some-io)
+        (do-some-other-io)]
+       :fail-fast true)
+```
+
+With `:fail-fast true`, the aggregate rejects as soon as a rejection is
+observed, with that rejection's cause; if the promises were already settled,
+handlers are attached in collection order, so the earliest rejected element in
+the collection wins. A successful result is unchanged: it still waits for
+every promise and returns the values in collection order. In either mode, the
+remaining promises are not cancelled and keep running to completion.
+
+Use `p/race` when the first settled outcome (success or rejection) is enough,
+`p/any` when the first successful result is enough, and `p/wait-all*` when you
+only need to know that every promise finished, regardless of its outcome.
+
 Is up to the user properly handle concurrency, `p/all` does not launches additional threads
 of execution.
 

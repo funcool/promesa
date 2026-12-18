@@ -449,6 +449,83 @@
                          (done)))
          nil))))
 
+(t/deftest all-waits-for-all-before-rejecting
+  (let [d1  (p/deferred)
+        d2  (p/deferred)
+        agg (p/all [d1 d2])]
+    (p/reject! d2 (ex-info "second" {}))
+    #?(:clj
+       (do
+         (t/is (= ::pending (p/await agg 100 ::pending)))
+         (p/resolve! d1 :one)
+         (let [v (p/await agg 2000 ::timeout)]
+           (t/is (p/rejected? agg))
+           (t/is (= "second" (ex-message (ex-cause v))))))
+       :cljs
+       (t/async done
+         (->> (p/delay 50)
+              (p/fnly (fn [_ _]
+                        (t/is (p/pending? agg))
+                        (p/resolve! d1 :one)
+                        (->> (p/delay 10)
+                             (p/fnly (fn [_ _]
+                                       (t/is (p/rejected? agg))
+                                       (t/is (= "second"
+                                                (ex-message (p/extract agg))))
+                                       (done)))))))
+         nil))))
+
+(t/deftest all-rejection-cause-is-first-in-array
+  (let [d1  (p/deferred)
+        d2  (p/deferred)
+        agg (p/all [d1 d2])]
+    (p/reject! d2 (ex-info "second-chrono" {}))
+    (p/reject! d1 (ex-info "first-array" {}))
+    #?(:clj
+       (let [v (p/await agg 2000 ::timeout)]
+         (t/is (p/rejected? agg))
+         (t/is (= "first-array" (ex-message (ex-cause v)))))
+       :cljs
+       (t/async done
+         (->> (p/delay 20)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? agg))
+                        (t/is (= "first-array"
+                                 (ex-message (p/extract agg))))
+                        (done))))
+         nil))))
+
+(t/deftest all-fail-fast-rejects-early
+  (let [d1     (p/deferred)
+        d2     (p/deferred)
+        agg    (p/all [d1 d2] :fail-fast true)
+        agg-ok (p/all [(p/resolved 2) (p/resolved 1)] :fail-fast true)]
+    (p/reject! d2 (ex-info "second" {}))
+    #?(:clj
+       (let [v (p/await agg 2000 ::timeout)]
+         (t/is (p/rejected? agg))
+         (t/is (= "second" (ex-message (ex-cause v))))
+         (t/is (p/pending? d1))
+         (p/resolve! d1 :one)
+         (t/is (= :one (p/await d1 2000 ::timeout)))
+         (t/is (= [2 1] (p/await agg-ok 2000 ::timeout))))
+       :cljs
+       (t/async done
+         (->> (p/delay 20)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? agg))
+                        (t/is (= "second"
+                                 (ex-message (p/extract agg))))
+                        (t/is (p/pending? d1))
+                        (p/resolve! d1 :one)
+                        (->> (p/delay 10)
+                             (p/fnly (fn [_ _]
+                                       (t/is (p/resolved? d1))
+                                       (t/is (= :one (p/extract d1)))
+                                       (t/is (= [2 1] (p/extract agg-ok)))
+                                       (done)))))))
+         nil))))
+
 (t/deftest compose-with-any
   (let [p1 (p/any [(promise-ko 100 :fail1)
                    (promise-ko 200 :fail2)
@@ -460,6 +537,20 @@
                       (done))))
        :clj
        (t/is (= @p1 :ok)))))
+
+#?(:cljs
+   (t/deftest compose-with-any-falsy-rejections
+     (t/async done
+       (let [p1 (p/any [(p/rejected nil) (p/resolved :good)])
+             p2 (p/any [(p/rejected false) (p/resolved :good2)])]
+         (->> (p/wait-all p1 p2)
+              (p/fnly (fn [_ _]
+                        (t/is (p/resolved? p1))
+                        (t/is (= :good (p/extract p1)))
+                        (t/is (p/resolved? p2))
+                        (t/is (= :good2 (p/extract p2)))
+                        (done))))
+         nil))))
 
 (t/deftest serial-execution-with-run
   (let [state (atom [])
@@ -1083,6 +1174,22 @@
                        (t/is (= "boom" (ex-message c)))
                        (done)))))))
 
+#?(:cljs
+   (t/deftest async-doseq-cleanup-throwing-pending-promise-does-not-hang
+     (let [iterator (js-obj
+                     "next" (fn [] (js/Promise.resolve #js {:done false :value 1}))
+                     "return" (fn []
+                                (throw (js/Promise. (fn [])))))
+           iterable (js-obj)
+           _        (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+           p        (p/async-doseq [x iterable]
+                      (throw (ex-info "boom" {})))]
+       (t/async done
+         (p/handle (p/race [p (p/delay 200 ::timeout)])
+                   (fn [_ c]
+                     (t/is (= "boom" (ex-message c)))
+                     (done)))))))
+
 (t/deftest unhandled-rejection-handler-api-test
   (let [handler (fn [_ _])]
     (t/is (nil? (pu/set-unhandled-rejection-handler! handler)))
@@ -1155,6 +1262,25 @@
             (pu/set-unhandled-rejection-handler! nil)
             (done))
           20)))))
+
+#?(:cljs
+   (t/deftest internal-observers-do-not-report-unhandled
+     (let [reports (atom [])
+           _       (pu/set-unhandled-rejection-handler!
+                    (fn [cause _] (swap! reports conj cause)))
+           _wait   (p/wait-all (p/rejected (ex-info "wait-input" {})))
+           _loop   (-> (p/loop [] (throw (ex-info "loop-boom" {})))
+                       (p/catch (constantly nil)))
+           timer   (px/schedule 1000 (fn [] :late))
+           _       (p/cancel timer)
+           _disc   (p/rejected (ex-info "discarded" {}))]
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (t/is (= ["discarded"] (mapv ex-message @reports)))
+            (pu/set-unhandled-rejection-handler! nil)
+            (done))
+          30)))))
 
 #?(:cljs
    (t/deftest native-promise-coerce
@@ -1344,6 +1470,43 @@
                         (t/is (= "src" (ex-message (p/extract kept))))
                         (t/is (p/rejected? superseded))
                         (t/is (= "cb-supersedes" (ex-message (p/extract superseded))))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest rejected-cause-is-not-assimilated
+     (t/async done
+       (let [cause-promise (p/resolved 42)
+             then-cause    (js-obj)
+             _             (js/Object.defineProperty
+                            then-cause "then"
+                            #js {:get (fn [] (throw (js/Error. "getter")))} )
+             via-then      (-> (p/rejected cause-promise) (p/then inc))
+             via-finally   (.finally (p/rejected cause-promise) (fn [] nil))
+             via-getter    (-> (p/rejected then-cause) (p/then inc))]
+         (->> (p/wait-all via-then via-finally via-getter)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? via-then))
+                        (t/is (identical? cause-promise (p/extract via-then)))
+                        (t/is (p/rejected? via-finally))
+                        (t/is (identical? cause-promise (p/extract via-finally)))
+                        (t/is (p/rejected? via-getter))
+                        (t/is (identical? then-cause (p/extract via-getter)))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest js-finally-non-callable-passes-through
+     (t/async done
+       (let [cause   (ex-info "src" {})
+             kept    (.finally (p/resolved 2) nil)
+             kept-rj (.finally (p/rejected cause) nil)]
+         (->> (p/wait-all kept kept-rj)
+              (p/fnly (fn [_ _]
+                        (t/is (p/resolved? kept))
+                        (t/is (= 2 (p/extract kept)))
+                        (t/is (p/rejected? kept-rj))
+                        (t/is (identical? cause (p/extract kept-rj)))
                         (done))))
          nil))))
 

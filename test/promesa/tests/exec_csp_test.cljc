@@ -104,6 +104,32 @@
                         (done))))
          nil))))
 
+#?(:cljs
+   (t/deftest cancel-timeout-put-prevents-delivery
+     (t/async done
+       (let [ch (sp/chan)
+             op (sp/put ch :v 1000 ::timeout)]
+         (p/cancel op)
+         (->> (p/delay 20)
+              (p/fnly (fn [_ _]
+                        (t/is (p/cancelled? op))
+                        (t/is (nil? (sp/poll ch)))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest cancel-timeout-take-prevents-transfer
+     (t/async done
+       (let [ch (sp/chan)
+             op (sp/take ch 1000 ::timeout)]
+         (p/cancel op)
+         (->> (p/delay 20)
+              (p/fnly (fn [_ _]
+                        (t/is (p/cancelled? op))
+                        (t/is (false? (sp/offer ch :v)))
+                        (done))))
+         nil))))
+
 (t/deftest alts-priority-with-closed-put
   (let [ready  (sp/chan :buf 1)
         closed (sp/chan)]
@@ -320,15 +346,20 @@
      :cljs e))
 
 (t/deftest pipe-propagates-source-error
-  (let [ch1 (sp/chan :buf 2)
-        ch2 (sp/chan :buf 2)]
+  (let [ch1  (sp/chan :buf 2)
+        ch2  (sp/chan :buf 2)
+        boom (ex-info "pipe-boom" {:code 1})]
     (sp/pipe ch1 ch2)
     (sp/offer ch1 :a)
-    (sp/close ch1 (ex-info "pipe-boom" {}))
+    (sp/close ch1 boom)
     #?(:clj
        (do
          (t/is (= :a (sp/take! ch2 2000 ::timeout)))
-         (t/is (= "pipe-boom" (ex-message (innermost-cause (p/await (sp/take ch2) 2000 ::timeout)))))
+         (px/sleep 200)
+         (let [cause (try (sp/poll ch2)
+                          (catch clojure.lang.ExceptionInfo e e))]
+           (t/is (identical? boom cause))
+           (t/is (= {:code 1} (ex-data cause))))
          (t/is (sp/closed? ch2)))
        :cljs
        (t/async done
@@ -345,14 +376,19 @@
 (t/deftest mult-propagates-source-error
   (let [src  (sp/chan :buf 2)
         dest (sp/chan :buf 2)
+        boom (ex-info "mult-boom" {:code 2})
         m    (sp/mult* src)]
     (sp/tap m dest)
     #?(:clj
        (do
          (sp/>! src :a)
          (t/is (= :a (sp/take! dest 2000 ::timeout)))
-         (sp/close src (ex-info "mult-boom" {}))
-         (t/is (= "mult-boom" (ex-message (innermost-cause (p/await (sp/take dest) 2000 ::timeout)))))
+         (sp/close src boom)
+         (px/sleep 200)
+         (let [cause (try (sp/poll dest)
+                          (catch clojure.lang.ExceptionInfo e e))]
+           (t/is (identical? boom cause))
+           (t/is (= {:code 2} (ex-data cause))))
          (t/is (sp/closed? dest)))
        :cljs
        (t/async done
@@ -377,7 +413,7 @@
          (t/is (= :a (sp/take! ch 2000 ::timeout)))
          (t/is (= "Can't put nil on channel" (ex-message (innermost-cause (p/await (sp/take ch) 2000 ::timeout)))))
          (t/is (sp/closed? ch))
-         (t/is (nil? (p/await rs 2000 ::timeout))))
+         (t/is (= "Can't put nil on channel" (ex-message (innermost-cause (p/await rs 2000 ::timeout))))))
        :cljs
        (t/async done
          (->> rs
@@ -390,6 +426,41 @@
                           (t/is (sp/closed? ch))
                           (done))))
          nil))))
+
+(t/deftest onto-chan-failure-without-close-rejects-and-stays-open
+  (let [ch (sp/chan :buf 3)
+        rs (sp/onto-chan ch [:a nil :b] false)]
+    #?(:clj
+       (do
+         (t/is (= :a (sp/take! ch 2000 ::timeout)))
+         (t/is (= "Can't put nil on channel" (ex-message (innermost-cause (p/await rs 2000 ::timeout)))))
+         (t/is (false? (sp/closed? ch)))
+         (t/is (nil? (sp/poll ch)))
+         (t/is (true? (sp/offer ch :fresh)))
+         (t/is (= :fresh (sp/poll ch))))
+       :cljs
+       (t/async done
+         (p/handle rs (fn [_ c]
+                        (t/is (= "Can't put nil on channel" (ex-message c)))
+                        (t/is (false? (sp/closed? ch)))
+                        (t/is (= :a (sp/poll ch)))
+                        (t/is (nil? (sp/poll ch)))
+                        (t/is (true? (sp/offer ch :fresh)))
+                        (t/is (= :fresh (sp/poll ch)))
+                        (done)))
+         nil))))
+
+#?(:clj
+   (t/deftest onto-chan-initial-seq-failure-propagates
+     (let [coll (reify clojure.lang.Seqable
+                  (seq [_] (throw (ex-info "seq-boom" {}))))
+           ch   (sp/chan :buf 3)
+           rs   (sp/onto-chan ch coll)]
+       (t/is (= "seq-boom" (ex-message (innermost-cause (p/await rs 2000 ::timeout)))))
+       (t/is (sp/closed? ch))
+       (let [cause (try (sp/poll ch)
+                        (catch clojure.lang.ExceptionInfo e e))]
+         (t/is (= "seq-boom" (ex-message cause)))))))
 
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]
@@ -426,11 +497,16 @@
    (t/deftest merge-propagates-source-error
      (let [ch1 (sp/chan :buf 2)
            ch2 (sp/chan :buf 2)
+           boom (ex-info "merge-boom" {:code 3})
            out (sp/merge [ch1 ch2])]
        (sp/offer ch1 :a)
-       (sp/close ch1 (ex-info "merge-boom" {}))
+       (sp/close ch1 boom)
        (t/is (= :a (sp/take! out 2000 ::timeout)))
-       (t/is (= "merge-boom" (ex-message (innermost-cause (p/await (sp/take out) 2000 ::timeout)))))
+       (px/sleep 200)
+       (let [cause (try (sp/poll out)
+                        (catch clojure.lang.ExceptionInfo e e))]
+         (t/is (identical? boom cause))
+         (t/is (= {:code 3} (ex-data cause))))
        (t/is (sp/closed? out)))))
 
 #?(:clj

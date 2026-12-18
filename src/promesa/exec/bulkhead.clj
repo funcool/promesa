@@ -25,6 +25,7 @@
    java.util.concurrent.LinkedBlockingQueue
    java.util.concurrent.Semaphore
    java.util.concurrent.TimeUnit
+   java.util.concurrent.atomic.AtomicBoolean
    java.util.concurrent.atomic.AtomicLong
    java.util.concurrent.atomic.AtomicInteger
    java.util.function.Supplier))
@@ -52,9 +53,9 @@
   []
   (System/currentTimeMillis))
 
-(declare enqueue-task)
+(declare enqueue-task drain-queue)
 
-(deftype Task [bulkhead f inst settler]
+(deftype Task [bulkhead f inst settler started]
   clojure.core/Inst
   (inst-ms* [_] inst)
 
@@ -64,6 +65,7 @@
           executor  (:executor bulkhead)]
 
       (log "cmd:" "Task/run" "f:" (hash f) "task:" (hash this) "done" done? "START")
+      (.set ^AtomicBoolean started true)
       (try
         (.run ^Runnable f)
         (finally
@@ -72,7 +74,7 @@
                "task:" (hash this)
                "permits:" (.availablePermits ^Semaphore semaphore)
                "END")
-          (.execute ^Executor executor ^Runnable bulkhead))))))
+          (drain-queue bulkhead))))))
 
 (defrecord Bulkhead [^Executor executor
                      ^Semaphore semaphore
@@ -123,66 +125,54 @@
   pt/IInvoke
 
   (-invoke [this f]
-    (let [^CompletableFuture result (CompletableFuture.)
-          runner (atom nil)
-          wrapped (px/wrap-bindings f)]
+    (let [task           (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))
+          dispatch-cause (atom nil)]
       (try
         (enqueue-task this
-                      (fn []
-                        (when-not (.isCancelled result)
-                          (reset! runner (Thread/currentThread))
-                          (try (.complete result (wrapped))
-                               (catch Throwable cause
-                                 (.completeExceptionally result cause))
-                               (finally
-                                 (reset! runner nil)))))
+                      (fn [] (.run ^FutureTask task))
                       (fn [cause]
-                        (.completeExceptionally result cause)))
+                        (reset! dispatch-cause cause)
+                        (.cancel ^FutureTask task true)))
         (catch Throwable cause
           (throw (java.util.concurrent.ExecutionException. cause))))
       (try
-        (.get result)
+        (.get ^FutureTask task)
         (catch InterruptedException cause
-          (.cancel result true)
-          (when-let [thread @runner]
-            (.interrupt ^Thread thread))
+          (.cancel ^FutureTask task true)
           (.interrupt (Thread/currentThread))
-          (throw cause)))))
+          (throw cause))
+        (catch java.util.concurrent.CancellationException cause
+          (if-let [dc @dispatch-cause]
+            (throw (java.util.concurrent.ExecutionException. dc))
+            (throw cause))))))
 
   (-invoke [this f ms-or-duration]
-    (let [timeout (if (instance? Duration ms-or-duration)
-                    (.toMillis ^Duration ms-or-duration)
-                    (long ms-or-duration))
-          ^CompletableFuture result (CompletableFuture.)
-          runner (atom nil)
-          wrapped (px/wrap-bindings f)]
+    (let [timeout        (if (instance? Duration ms-or-duration)
+                           (.toMillis ^Duration ms-or-duration)
+                           (long ms-or-duration))
+          task           (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))
+          dispatch-cause (atom nil)]
       (try
         (enqueue-task this
-                      (fn []
-                        (when-not (.isCancelled result)
-                          (reset! runner (Thread/currentThread))
-                          (try (.complete result (wrapped))
-                               (catch Throwable cause
-                                 (.completeExceptionally result cause))
-                               (finally
-                                 (reset! runner nil)))))
+                      (fn [] (.run ^FutureTask task))
                       (fn [cause]
-                        (.completeExceptionally result cause)))
+                        (reset! dispatch-cause cause)
+                        (.cancel ^FutureTask task true)))
         (catch Throwable cause
           (throw (java.util.concurrent.ExecutionException. cause))))
       (try
-        (.get result ^long timeout TimeUnit/MILLISECONDS)
+        (.get ^FutureTask task ^long timeout TimeUnit/MILLISECONDS)
         (catch java.util.concurrent.TimeoutException cause
-          (.cancel result true)
-          (when-let [thread @runner]
-            (.interrupt ^Thread thread))
+          (.cancel ^FutureTask task true)
           (throw cause))
         (catch InterruptedException cause
-          (.cancel result true)
-          (when-let [thread @runner]
-            (.interrupt ^Thread thread))
+          (.cancel ^FutureTask task true)
           (.interrupt (Thread/currentThread))
-          (throw cause)))))
+          (throw cause))
+        (catch java.util.concurrent.CancellationException cause
+          (if-let [dc @dispatch-cause]
+            (throw (java.util.concurrent.ExecutionException. dc))
+            (throw cause))))))
 
   Executor
   (execute [this f]
@@ -190,21 +180,41 @@
 
   Runnable
   (run [this]
-    (log "cmd:" "Bulkhead/run" "queue:" (.size queue) "permits:" (.availablePermits semaphore))
+    (drain-queue this)))
+
+(defn- dispatch-task
+  "Hand one already-permitted task to the underlying executor. A
+  failure before the task started releases the permit and settles the
+  task exactly once; a failure after start (an inline executor
+  propagating a body throw) must not release or settle again: the
+  permit was already returned by Task/run and the body wrapper has
+  already settled any promise it owns."
+  [bulkhead ^Task task]
+  (let [^Executor executor (:executor bulkhead)
+        ^Semaphore semaphore (:semaphore bulkhead)]
+    (try
+      (.execute executor ^Runnable task)
+      (catch Throwable cause
+        (when-not (.get ^AtomicBoolean (.-started task))
+          (psm/release semaphore :permits 1)
+          (when-let [settler (.-settler task)]
+            (try (settler cause)
+                 (catch Throwable _ignored))))))))
+
+(defn- drain-queue
+  "Dispatch queued tasks while permits are available. Called both as
+  the bulkhead dispatcher runnable and directly after a task releases
+  its permit, so draining never depends on a further dispatcher
+  submission that the executor might reject."
+  [bulkhead]
+  (let [^Semaphore semaphore (:semaphore bulkhead)
+        ^BlockingQueue queue (:queue bulkhead)]
     (loop []
-      (log "cmd:" "Bulkhead/run$loop1" "queue:" (.size queue) "permits:" (.availablePermits semaphore))
       (when-let [^Task task (when (pt/-try-acquire semaphore)
-                        (if-let [task (-poll queue)]
-                          task
-                          (pt/-release semaphore)))]
-        (log "cmd:" "Bulkhead/run$loop2" "task:" (hash task) "available-permits:" (.availablePermits semaphore))
-        (try
-          (.execute ^Executor executor ^Runnable task)
-          (catch Throwable cause
-            (psm/release semaphore :permits 1)
-            (when-let [settler (.-settler task)]
-              (try (settler cause)
-                   (catch Throwable _ignored)))))
+                              (if-let [task (-poll queue)]
+                                task
+                                (pt/-release semaphore)))]
+        (dispatch-task bulkhead task)
         (recur)))))
 
 (defn- enqueue-task
@@ -213,7 +223,7 @@
   and settles its promise with the rejection cause instead of throwing;
   without a settler the failure is thrown to the caller after removal."
   [bulkhead f settler]
-  (let [task (Task. bulkhead f (instant) settler)
+  (let [task (Task. bulkhead f (instant) settler (AtomicBoolean. false))
         ^BlockingQueue queue (:queue bulkhead)
         ^Executor executor (:executor bulkhead)
         timeout (:timeout bulkhead)

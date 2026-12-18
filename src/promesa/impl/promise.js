@@ -82,7 +82,8 @@ goog.scope(function() {
 
     finally (f) {
       if (!isFunction(f)) {
-        throw new TypeError("finally callback is not a function");
+        // Standard JS: a non-callable argument is treated as absent.
+        return this.then(undefined, undefined);
       }
       // Standard JS finally: wait for the callback result, then
       // restore the original outcome unless the callback throws or
@@ -371,7 +372,7 @@ goog.scope(function() {
             // rethrows the cause, see the catch block below), without
             // the cost of throwing.
             state = REJECTED;
-            rvalue = (task.type === RESOLVE_TYPE_BIND) ? self.rejected(pvalue) : pvalue;
+            rvalue = pvalue;
           } else {
             rvalue = task.reject(pvalue);
             state = RESOLVED;
@@ -382,14 +383,7 @@ goog.scope(function() {
         }
       } catch (e) {
         state = REJECTED;
-        if (task.type === RESOLVE_TYPE_BIND) {
-          // This is a special case, for handle when an exception is
-          // raised inside a handler instead of returning a resovled
-          // or rejected promise instance
-          rvalue = self.rejected(e);
-        } else {
-          rvalue = e;
-        }
+        rvalue = e;
       }
 
       // console.log(":: process-task:",
@@ -409,7 +403,12 @@ goog.scope(function() {
   function resolveTask(task, state, value) {
     if (task.deferred === undefined && task.complete === undefined) return;
 
-    if (task.type === RESOLVE_TYPE_MAP) {
+    if (state === REJECTED) {
+      // A rejection settles directly with its cause: never inspect the
+      // cause as a thenable, it may itself be a promise or carry a
+      // throwing `then` getter.
+      settleTask(task, REJECTED, value);
+    } else if (task.type === RESOLVE_TYPE_MAP) {
       settleTask(task, state, value);
     } else if (task.type === RESOLVE_TYPE_FLATTEN) {
       if (isPromiseImpl(value)) {
@@ -519,9 +518,11 @@ goog.scope(function() {
     return p;
   };
 
-  self.all = function all (promises) {
+  self.all = function all (promises, failFast) {
     const deferred = self.deferred();
     const results = new Array(promises.length);
+    const causes = new Array(promises.length);
+    const rejected = new Array(promises.length).fill(false);
     let pending = promises.length;
     if (pending === 0) {
       deferred.resolve(results);
@@ -535,12 +536,25 @@ goog.scope(function() {
       const coerced = self.coerce(item);
       coerced.handle((v, c) => {
         if (coerced[STATE] === REJECTED) {
-          deferred.reject(c);
+          causes[index] = c;
+          rejected[index] = true;
+          if (failFast) {
+            deferred.reject(c);
+          }
         } else {
           results[index] = v;
-          pending -= 1;
-          if (pending === 0) {
+        }
+        pending -= 1;
+        if (pending === 0) {
+          if (failFast) {
             deferred.resolve(results);
+          } else {
+            const firstRejected = rejected.indexOf(true);
+            if (firstRejected >= 0) {
+              deferred.reject(causes[firstRejected]);
+            } else {
+              deferred.resolve(results);
+            }
           }
         }
       });

@@ -40,7 +40,19 @@ Additionally to the executor interface, it also implemens the new
 to the `px/invoke` helper: `invoke` runs the task on the resolved
 executor and waits for it, the invoke duration bounds execution
 (interrupting the task on timeout), and task failures surface as
-`ExecutionException`.
+`ExecutionException`. Cancellation is owned by that `FutureTask`:
+cancelling before the task starts prevents its body from running,
+and a body that throws `CancellationException` also surfaces as an
+`ExecutionException` with that cause. Note that with an inline
+executor (such as `:current-thread`) the body runs during submission
+itself, so an `invoke` timeout cannot interrupt it while it runs.
+
+Every accepted task settles its promise exactly once. If the
+underlying executor rejects a dispatch — including when queued work
+is dispatched after a permit is released — the affected
+`submit`/`run`/`invoke` call settles rejected with that rejection
+and the permit is returned, instead of losing the permit or leaving
+the promise pending forever.
 
 
 ## Available options

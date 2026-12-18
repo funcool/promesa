@@ -129,6 +129,45 @@
       (finally
         (.countDown release)))))
 
+(t/deftest bulkhead-invoke-wraps-cancellation-exception-from-body
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                               :executor (px/cached-executor)})
+        thrower  (fn [] (throw (java.util.concurrent.CancellationException. "body-cancel")))]
+    (let [cause (try
+                  (px/invoke instance thrower)
+                  (catch java.util.concurrent.ExecutionException e e))]
+      (t/is (instance? java.util.concurrent.CancellationException (.getCause cause))))
+    (let [cause (try
+                  (px/invoke instance thrower 2000)
+                  (catch java.util.concurrent.ExecutionException e e))]
+      (t/is (instance? java.util.concurrent.CancellationException (.getCause cause))))))
+
+(t/deftest bulkhead-invoke-cancel-before-start-does-not-run-body
+  (let [instance (pbh/create {:permits 1 :queue 10 :type :executor
+                               :executor (px/cached-executor)})
+        started  (java.util.concurrent.CountDownLatch. 1)
+        release  (java.util.concurrent.CountDownLatch. 1)
+        res-a    (px/submit instance (fn []
+                                       (.countDown started)
+                                       (.await release)
+                                       :a))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [ran    (atom false)
+            fut    (future (px/invoke instance (fn []
+                                                 (reset! ran true)
+                                                 :b)))]
+        (px/sleep 200)
+        (.cancel fut true)
+        (.countDown release)
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (px/sleep 300)
+        (t/is (false? @ran))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= 42 (px/invoke instance (constantly 42) 2000))))
+      (finally
+        (.countDown release)))))
+
 (t/deftest bulkhead-with-invoke-2
   (let [executor (px/single-executor)
         instance (pbh/create {:permits 1 :queue 1 :type :executor :executor executor})
@@ -226,6 +265,55 @@
   (t/is (false? (pbh/bulkhead? {})))
   (t/is (false? (pbh/bulkhead? (px/cached-executor)))))
 
+(t/deftest bulkhead-inline-executor-body-throw-keeps-permit
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                               :executor (px/current-thread-executor)})
+        res      (px/submit instance (fn [] (throw (ex-info "body-boom" {}))))]
+    (t/is (p/rejected? res))
+    (t/is (= "body-boom" (ex-message (pu/unwrap-exception (pu/try! @res)))))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))))
+
+(t/deftest bulkhead-reactivation-rejection-settles-queued
+  (let [pool        (px/cached-executor)
+        rejecting?  (atom false)
+        rejecting   (reify java.util.concurrent.Executor
+                      (execute [_ runnable]
+                        (if @rejecting?
+                          (throw (java.util.concurrent.RejectedExecutionException. "shutdown"))
+                          (.execute ^java.util.concurrent.ExecutorService pool ^Runnable runnable))))
+        instance    (pbh/create {:permits 1 :queue 10 :type :executor :executor rejecting})
+        started     (java.util.concurrent.CountDownLatch. 1)
+        release     (java.util.concurrent.CountDownLatch. 1)
+        res-a       (px/submit instance (fn []
+                                          (.countDown started)
+                                          (.await release)
+                                          :a))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [res-b    (px/submit instance (constantly :b))
+            res-c    (px/run instance (constantly :c))
+            future-d (future (px/invoke instance (constantly :d)))]
+        (reset! rejecting? true)
+        (.countDown release)
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (let [v (p/await res-b 2000 ::timeout)]
+          (t/is (pu/execution-exception? v))
+          (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v))))
+        (let [v (p/await res-c 2000 ::timeout)]
+          (t/is (pu/execution-exception? v))
+          (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v))))
+        (t/is (thrown? java.util.concurrent.ExecutionException
+                       (deref future-d 2000 ::timeout)))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= 0 (:queue (pbh/get-stats instance))))
+        (reset! rejecting? false)
+        (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
+      (finally
+        (.countDown release)
+        (.shutdown pool)))))
+
 (t/deftest bulkhead-cancelled-queued-submit-does-not-run
   (let [instance (pbh/create {:permits 1 :queue 10 :type :executor
                               :executor (px/cached-executor)})
@@ -241,6 +329,31 @@
             res-b (px/submit instance (fn []
                                         (reset! ran true)
                                         :b))]
+        (p/cancel! res-b)
+        (t/is (p/cancelled? res-b))
+        (.countDown release)
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (px/sleep 300)
+        (t/is (false? @ran))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
+      (finally
+        (.countDown release)))))
+
+(t/deftest bulkhead-cancelled-queued-run-does-not-run
+  (let [instance (pbh/create {:permits 1 :queue 10 :type :executor
+                               :executor (px/cached-executor)})
+        started  (java.util.concurrent.CountDownLatch. 1)
+        release  (java.util.concurrent.CountDownLatch. 1)
+        res-a    (px/submit instance (fn []
+                                       (.countDown started)
+                                       (.await release)
+                                       :a))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [ran   (atom false)
+            res-b (px/run instance (fn []
+                                     (reset! ran true)))]
         (p/cancel! res-b)
         (t/is (p/cancelled? res-b))
         (.countDown release)

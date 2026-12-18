@@ -24,6 +24,15 @@
 - **Breaking change (ClojureScript):** `promesa.core/all` now rejects
   when an element is a bare `Error`/`ex-info` value, matching JVM `all`
   and `race`, instead of resolving it as a plain value
+- Add an opt-in `:fail-fast true` option to `promesa.core/all`: by
+  default `all` now settles only after every element has settled on
+  both platforms (ClojureScript previously settled sequentially in
+  element order), resolving with the element values in input order or
+  rejecting with the cause of the first rejected element in input
+  order; with `:fail-fast true` it rejects as soon as a rejection is
+  observed, while a successful result still waits for every element
+  and returns the same ordered values. Remaining elements are not
+  cancelled in either mode
 - Fix ClojureScript falsy rejection reasons (`nil`, `false`, `0`, `""`)
   and falsy throws being silently converted to successful resolutions;
   outcomes are now tracked by promise state across `then`, `fmap`,
@@ -35,19 +44,23 @@
   handled downstream: attaching any reaction now transfers the
   responsibility to the derived promise, which reports exactly once;
   `promesa.core/all` likewise attaches element reactions eagerly, so
-  handled `all` results no longer report
+  handled `all` results no longer report; internal observations in
+  `wait-all*`, `any`, `loop` and timers likewise no longer report
+  rejections that the caller already handles
 - Fix `wrap-bindings` on the JVM observing later same-thread bindings
   instead of the captured frame; the captured frame is now always
   installed (and the previous frame restored afterwards)
 - Fix `promesa.core/create` hanging forever when the factory throws an
-  `Error` or the submission itself fails (for example a shut-down
-  executor), and `promesa.core/loop` hanging forever when initial
+  `Error`, the submission itself fails (for example a shut-down
+  executor), or the executor returns an already-cancelled dispatch
+  promise on the JVM, and `promesa.core/loop` hanging forever when initial
   bindings throw or `recur` is given the wrong number of values; both
   now reject the returned promise, including falsy throws on
   ClojureScript
 - Fix `async-doseq` calling iterator `return()` on success and not
   awaiting asynchronous cleanup on abrupt completion; cleanup failures
-  no longer mask the original body error
+  (returned or thrown synchronously) no longer mask the original body
+  error or hang the iteration
 - Add a one-arity form to `promesa.core/chain` so zero-form threading
   (`p/->`, `p/->>`) returns the coerced promise instead of throwing
 - Fix CSP channel edge cases: putting on a closed channel no longer
@@ -57,18 +70,34 @@
   closed taps, and `pipe`/`merge`/`mult`/`onto-chan` now close their
   destinations with the source cause when the source closes with an
   exception instead of leaving them open
+- Fix CSP `onto-chan` resolving as a success after a failed copy: it
+  now rejects its returned promise with the failure cause in both
+  `close?` modes (closing the destination with that cause only when
+  `close?` is true), `pipe`/`mult`/`merge` forward the exact source
+  cause instead of the blocking-read `ExecutionException` wrapper,
+  and cancelling a timeout `put`/`take` cancels the operation again
+  on ClojureScript
 - Fix the async bulkhead permanently losing a permit (starving all
   later tasks) when the underlying executor rejected a queued task:
   the affected `submit` promise now rejects with the executor
   rejection and the permit is released exactly once; cancelled queued
   `submit`/`run` tasks no longer execute their bodies when a permit
-  frees
+  frees. Permits are also released exactly once when the task body
+  throws under an inline executor, a rejected dispatcher reactivation
+  now settles already-queued `submit`/`run`/`invoke` calls instead of
+  leaving them pending, and async `invoke` cancellation is owned by a
+  `FutureTask` again (a body-thrown `CancellationException` surfaces
+  as `ExecutionException` with that cause)
 - Fix `promesa.exec.bulkhead/bulkhead?` throwing NPE for every input;
   it now recognises both bulkhead types created by
   `promesa.exec.bulkhead/create`
 - Fix ClojureScript thenable assimilation hanging or throwing
-  synchronously when the `then` getter or call throws, and a throwing
-  completion aborting sibling callbacks queued on the same promise
+  synchronously when the `then` getter or call throws, a throwing
+  completion aborting sibling callbacks queued on the same promise,
+  and rejected promises assimilating a promise-valued cause as a
+  successful result instead of rejecting with it; JS `.finally` with
+  a non-callable argument now preserves the original outcome instead
+  of throwing synchronously
 - Tooling: `promesa.tests.main` now runs every test namespace for the
   platform and exits non-zero on errors as well as failures
 

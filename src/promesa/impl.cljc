@@ -70,13 +70,43 @@
      :cljs
      (impl/coerce v)))
 
+#?(:clj
+   (defn- unwrap-cause
+     [cause]
+     (cond
+       (instance? CompletionException cause)
+       (or (.getCause ^CompletionException cause) cause)
+
+       (instance? ExecutionException cause)
+       (or (.getCause ^ExecutionException cause) cause)
+
+       :else cause)))
+
 (defn all
-  [promises]
-  #?(:cljs (-> (impl/all (into-array (map pt/-promise promises)))
+  [promises & {:keys [fail-fast] :or {fail-fast false}}]
+  #?(:cljs (-> (impl/all (into-array (map pt/-promise promises)) fail-fast)
                (pt/-fmap vec))
-     :clj (let [promises (map pt/-promise promises)]
-            (-> (CompletableFuture/allOf (into-array CompletableFuture promises))
-                (pt/-fmap (fn [_] (mapv pt/-extract promises)))))))
+     :clj (let [promises (vec (map pt/-promise promises))]
+            (if fail-fast
+              (let [result    (CompletableFuture.)
+                    results   (object-array (count promises))
+                    remaining (atom (count promises))
+                    failed    (atom false)]
+                (if (zero? (count promises))
+                  (.complete ^CompletableFuture result [])
+                  (doseq [[idx p] (map-indexed vector promises)]
+                    (pt/-hmap p (fn [v cause]
+                                  (if (pt/-rejected? p)
+                                    (let [cause (unwrap-cause cause)]
+                                      (when (compare-and-set! failed false true)
+                                        (.completeExceptionally ^CompletableFuture result cause)))
+                                    (aset ^objects results idx v))
+                                  (when (and (zero? (swap! remaining dec))
+                                             (compare-and-set! failed false true))
+                                    (.complete ^CompletableFuture result (vec results)))))))
+                result)
+              (-> (CompletableFuture/allOf (into-array CompletableFuture promises))
+                  (pt/-fmap (fn [_] (mapv pt/-extract promises))))))))
 
 (defn race
   [promises]

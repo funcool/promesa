@@ -199,7 +199,8 @@
                         #(when-let [f (commit h)]
                            (f timeout-value)))]
      (pt/-take port h)
-     (p/finally d (fn [_ _] (p/cancel t))))))
+     (pt/-hmap d (fn [_ _] (p/cancel t)))
+     d)))
 
 (defn put
   {:no-doc true}
@@ -214,7 +215,8 @@
                         #(when-let [f (commit h)]
                            (f timeout-value)))]
      (pt/-put port val h)
-     (p/finally d (fn [_ _] (p/cancel t))))))
+     (pt/-hmap d (fn [_ _] (p/cancel t)))
+     d)))
 
 #?(:clj
    (defn chan->seq

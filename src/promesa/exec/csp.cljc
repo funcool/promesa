@@ -186,6 +186,16 @@
      ([port timeout-duration timeout-value]
       (p/join (take port timeout-duration timeout-value)))))
 
+#?(:clj
+   (defn- join-cause
+     "Strip exactly one ExecutionException layer added by the
+     blocking join (.get) behind take!/put!, preserving the original
+     channel-close cause identity."
+     [cause]
+     (if (instance? java.util.concurrent.ExecutionException cause)
+       (or (.getCause ^java.util.concurrent.ExecutionException cause) cause)
+       cause)))
+
 (defn- alts*
   [ports {:keys [priority]}]
   (let [ret     (p/deferred)
@@ -371,7 +381,7 @@
                             {:done true}
                             {:put (put! to v)}))
                         (catch Throwable cause
-                          {:error cause}))]
+                          {:error (join-cause cause)}))]
           (cond
             (:error outcome) (when close? (pt/-close to (:error outcome)))
             (:done outcome) (when close? (pt/-close to))
@@ -400,21 +410,28 @@
 
   By default the channel will be closed after the items are copied,
   but can be determined by the close? parameter. Returns a promise
-  that will be resolved with `nil` once the items are copied."
+  that will be resolved with `nil` once the items are copied, or
+  rejected with the copying failure cause; on failure the channel is
+  additionally closed with that cause when close? is true."
   ([ch coll] (onto-chan ch coll true))
   ([ch coll close?]
    #?(:clj
-      (go-loop [coll (seq coll)]
-        (let [outcome (try
-                        (if (and coll (put! ch (first coll)))
-                          {:next (next coll)}
-                          {:done true})
+      (let [source coll]
+        (go-loop [coll ::uninitialized]
+          (let [outcome (try
+                          (let [coll (if (= ::uninitialized coll)
+                                       (seq source)
+                                       coll)]
+                          (if (and coll (put! ch (first coll)))
+                            {:next (next coll)}
+                            {:done true}))
                         (catch Throwable cause
-                          {:error cause}))]
+                          {:error (join-cause cause)}))]
           (cond
-            (:error outcome) (when close? (close ch (:error outcome)))
+            (:error outcome) (do (when close? (close ch (:error outcome)))
+                                 (throw (:error outcome)))
             (:next outcome) (recur (:next outcome))
-            :else (when close? (close ch)))))
+            :else (when close? (close ch))))))
 
       :cljs
       (let [loop-p (p/loop [items (seq coll)]
@@ -429,7 +446,9 @@
             (when close?
               (if (p/rejected? loop-p)
                 (pt/-close ch c)
-                (pt/-close ch)))))))))
+                (pt/-close ch)))
+            (when (p/rejected? loop-p)
+              (throw c))))))))
 
 (defn onto-chan!
   "Puts the contents of coll into the supplied channel.
@@ -487,7 +506,7 @@
                                                                  (pt/-untap mx ch))))))))
                                 {:next true})))
                           (catch Throwable cause
-                            {:error cause}))]
+                            {:error (join-cause cause)}))]
             (cond
               (:error outcome) (->> @state
                                     (filter (comp true? peek))
@@ -675,7 +694,9 @@
   "Takes a collection of source channels and returns a channel which
   contains all values taken from them. The returned channel will be
   unbuffered by default, or opts can be supplied for channel creation.
-  The channel will close after all the source channels have closed."
+  The channel will close after all the source channels have closed,
+  or as soon as a source channel closes with an error, propagating
+  that error as its own close cause."
   [chs & {:as opts}]
   (let [out (chan opts)]
     (go-loop [cs (vec chs)]
@@ -689,7 +710,7 @@
                               {:next cs})))
                         {:done true})
                       (catch Throwable cause
-                        {:error cause}))]
+                        {:error (join-cause cause)}))]
         (cond
           (:error outcome) (close out (:error outcome))
           (:done outcome) (close out)

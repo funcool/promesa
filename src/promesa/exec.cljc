@@ -516,7 +516,7 @@
                       (catch :default cause
                         (pt/-reject! df cause))))
                   ms)]
-         (pt/-fnly df
+         (pt/-hmap df
                    (fn [_ c]
                      (when (pimpl/isCancellationError c)
                        (js/clearTimeout tid))))
@@ -717,7 +717,7 @@
                            ^long ms
                            TimeUnit/MILLISECONDS)]
 
-         (pt/-fnly df
+         (pt/-hmap df
                    (fn [_ cause]
                      (when (instance? CancellationException cause)
                        (.cancel ^Future sf true))))

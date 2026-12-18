@@ -4,6 +4,7 @@
    [promesa.exec.bulkhead :as pbh]
    [promesa.exec :as px]
    [promesa.util :as pu]
+   [promesa.protocols :as pt]
    [clojure.test :as t]))
 
 (t/use-fixtures
@@ -97,25 +98,64 @@
                   (px/submit :same-thread handler))]
     (t/is (= @result 12))))
 
+(t/deftest create-with-cancelled-dispatch-rejects
+  (let [called (atom false)
+        ex     (reify pt/IExecutor
+                 (-exec! [_ _task] nil)
+                 (-run! [_ _task]
+                   (let [cf (java.util.concurrent.CompletableFuture.)]
+                     (.cancel cf true)
+                     cf))
+                 (-submit! [_ _task] nil))
+        p1     (p/create (fn [resolve _]
+                           (reset! called true)
+                           (resolve 1))
+                         ex)
+        v1     (p/await p1 2000 ::timeout)]
+    (t/is (false? @called))
+    (t/is (p/rejected? p1))
+    (t/is (= "java.util.concurrent.CancellationException"
+             (.getName (class (ex-cause v1)))))))
+
 (t/deftest wrap-bindings-captures-frame-on-same-thread
-  ;; binding-conveyor-fn semantics replace the whole thread frame, which
-  ;; clobbers an enclosing `binding` pop on the same thread (standard
-  ;; clojure.core behavior too). Run wrap+invoke on one dedicated thread
-  ;; and capture the observed value before that pop.
+  ;; binding-conveyor-fn semantics replace the whole thread frame, but
+  ;; promesa restores the previous frame object afterwards, so an
+  ;; enclosing binding still exits normally on the same thread. Run
+  ;; on one dedicated thread and observe the caller context after the
+  ;; wrapped call, on both the return and throw paths.
   (let [result (promise)
         thread (Thread.
                 (fn []
-                  (let [wrapped (binding [*context* ::captured]
-                                  (px/wrap-bindings (fn [] *context*)))
-                        seen    (atom nil)]
-                    (try
+                  (binding [*context* ::caller]
+                    (let [wrapped       (binding [*context* ::captured]
+                                          (px/wrap-bindings (fn [] *context*)))
+                          wrapped-throw (binding [*context* ::captured]
+                                          (px/wrap-bindings
+                                           (fn []
+                                             (let [seen-throw *context*]
+                                               (throw (ex-info "wrapped-boom" {:seen seen-throw}))))))
+                          observations  (atom {})]
                       (binding [*context* ::other]
-                        (reset! seen (wrapped)))
-                      (catch IllegalStateException _))
-                    (deliver result @seen))))]
+                        (swap! observations assoc :seen (wrapped)))
+                      (swap! observations assoc :after-return *context*)
+                      (try
+                        (binding [*context* ::other]
+                          (wrapped-throw))
+                        (catch clojure.lang.ExceptionInfo e
+                          (swap! observations assoc
+                                 :threw true
+                                 :throw-seen (:seen (ex-data e)))))
+                      (swap! observations assoc :after-throw *context*)
+                      (deliver result @observations)))))]
     (.start thread)
     (.join thread 5000)
-    (t/is (= ::captured @result))))
+    (t/is (false? (.isAlive thread)))
+    (t/is (= {:seen         ::captured
+              :after-return ::caller
+              :threw        true
+              :throw-seen   ::captured
+              :after-throw  ::caller}
+             (deref result 5000 ::timeout)))))
 
 (t/deftest invoke-1
   (let [context (reify
