@@ -1,24 +1,24 @@
 (ns promesa.tests.main
   (:require
-   [clojure.test :as t])
-  #?(:clj (:require [promesa.tests.core-test]
-                    [promesa.tests.exec-test]
-                    [promesa.tests.exec-bulkhead-test]
-                    [promesa.tests.exec-csp-test]
-                    [promesa.tests.exec-csp-buffers-test]))
-  #?(:cljs (:require [promesa.tests.core-test]
-                     [promesa.tests.exec-csp-test]
-                     [promesa.tests.exec-csp-buffers-test]
-                     [promesa.tests.promise-scheduling-test])))
+   [clojure.test :as t]
+   [promesa.tests.core-test]
+   [promesa.tests.exec-csp-test]
+   [promesa.tests.exec-csp-buffers-test]
+   #?@(:clj [[promesa.tests.exec-test]
+             [promesa.tests.exec-bulkhead-test]]
+       :cljs [[promesa.tests.promise-scheduling-test]])))
 
 #?(:cljs
    (do
      (enable-console-print!)
-     (set! *main-cli-fn* #(t/run-tests
-                           'promesa.tests.core-test
-                           'promesa.tests.exec-csp-test
-                           'promesa.tests.exec-csp-buffers-test
-                           'promesa.tests.promise-scheduling-test)))
+     (defn -main
+       [& args]
+       (t/run-tests
+        'promesa.tests.core-test
+        'promesa.tests.exec-csp-test
+        'promesa.tests.exec-csp-buffers-test
+        'promesa.tests.promise-scheduling-test))
+     (set! *main-cli-fn* -main))
    :clj
    (defn -main
      [& args]

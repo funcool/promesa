@@ -33,7 +33,6 @@
   #?(:clj
      (:import
       java.util.concurrent.CompletableFuture
-      java.util.concurrent.CountDownLatch
       java.util.function.BiFunction)))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -222,7 +221,7 @@
      .get translation can strip a layer from it. A synchronous throw
      from the put call itself is likewise preserved as-is, and an
      interruption of the wait itself (for example an
-     InterruptedException from the latch) is also returned as an
+     InterruptedException from the wait) is also returned as an
      {:error cause} outcome so callers close the destination
      through their usual error path instead of escaping."
      [port val]
@@ -230,17 +229,12 @@
                       (catch Throwable cause {:error cause}))]
        (if (:error stage)
          stage
-         (let [result (volatile! ::pending)
-               latch  (CountDownLatch. 1)]
-           (.handle ^CompletableFuture (:promise stage)
-                    (reify BiFunction
-                      (apply [_ v ex]
-                        (vreset! result (if ex {:error ex} {:result v}))
-                        (.countDown latch)
-                        nil)))
+         (let [result (.handle ^CompletableFuture (:promise stage)
+                               (reify BiFunction
+                                 (apply [_ v ex]
+                                   (if ex {:error ex} {:result v}))))]
            (try
-             (.await latch)
-             @result
+             (.get ^CompletableFuture result)
              (catch Throwable cause
                {:error cause})))))))
 

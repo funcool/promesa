@@ -16,6 +16,41 @@
 
 (def ^:dynamic *my-dyn-var* nil)
 
+(t/deftest exec-fire-and-forget
+  (let [called (atom false)
+        cause (ex-info "inline" {})
+        failure (px/exec :current-thread #(throw cause))]
+    (t/is (nil? (px/exec :current-thread #(reset! called true))))
+    (t/is @called)
+    (t/is (p/rejected? failure))
+    (t/is (identical? cause (pu/unwrap-exception (p/await failure)))))
+  (let [cause (ex-info "submission" {})
+        executor (reify java.util.concurrent.Executor
+                   (execute [_ _] (throw cause)))
+        failure (binding [px/*default-executor* executor]
+                  (px/exec (constantly nil)))]
+    (t/is (p/rejected? failure))
+    (t/is (identical? cause (pu/unwrap-exception (p/await failure)))))
+  (let [observed (promise)
+        completed (promise)
+        cause (ex-info "async" {})
+        factory (reify java.util.concurrent.ThreadFactory
+                  (newThread [_ task]
+                    (doto (Thread. ^Runnable task)
+                      (.setUncaughtExceptionHandler
+                       (reify Thread$UncaughtExceptionHandler
+                         (uncaughtException [_ _ error]
+                           (deliver observed error)))))))
+        executor (java.util.concurrent.Executors/newSingleThreadExecutor factory)]
+    (try
+      (binding [px/*default-executor* executor]
+        (t/is (nil? (px/exec #(deliver completed true))))
+        (t/is (= true (deref completed 5000 ::timeout)))
+        (t/is (nil? (px/exec #(throw cause))))
+        (t/is (identical? cause (deref observed 5000 ::timeout))))
+      (finally
+        (.shutdownNow executor)))))
+
 (t/deftest check-dynamic-vars-with-dispatch
   (let [executor (px/single-executor)
         result   (binding [*my-dyn-var* 10]
@@ -116,6 +151,21 @@
     (t/is (p/rejected? p1))
     (t/is (= "java.util.concurrent.CancellationException"
              (.getName (class (ex-cause v1)))))))
+
+(t/deftest create-with-failed-minimal-dispatch-stage
+  (let [called (atom false)
+        boom   (ex-info "dispatch failed" {})
+        cf     (java.util.concurrent.CompletableFuture.)
+        _      (.completeExceptionally cf boom)
+        ex     (reify pt/IExecutor
+                 (-exec! [_ _task] nil)
+                 (-run! [_ _task] (.minimalCompletionStage cf))
+                 (-submit! [_ _task] nil))
+        result (p/create (fn [_ _] (reset! called true)) ex)
+        value  (p/await result 100 ::timeout)]
+    (t/is (false? @called))
+    (t/is (p/rejected? result))
+    (t/is (identical? boom (ex-cause value)))))
 
 (t/deftest all-and-any-accept-minimal-completion-stage
   (let [cf-ok  (java.util.concurrent.CompletableFuture.)

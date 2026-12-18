@@ -147,6 +147,12 @@ goog.scope(function() {
 
     handle (fn, resolveType) {
       this[REJECTION_HANDLED] = true;
+      this.observe(fn, resolveType);
+    }
+
+    // Internal settlement observers do not assume responsibility for
+    // a rejection and must not create a discarded derived promise.
+    observe (fn, resolveType) {
       resolveType = resolveType ?? RESOLVE_TYPE_MAP;
 
       this[QUEUE].push({
@@ -508,6 +514,9 @@ goog.scope(function() {
   };
 
   self.unhandledRejectionHandler = null;
+  self.setUnhandledRejectionHandler = function (handler) {
+    self.unhandledRejectionHandler = handler;
+  };
 
   self.rejected = function rejected (reason) {
     const p = new PromiseImpl();

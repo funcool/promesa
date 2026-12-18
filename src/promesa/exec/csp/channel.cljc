@@ -199,7 +199,11 @@
                         #(when-let [f (commit h)]
                            (f timeout-value)))]
      (pt/-take port h)
-     (pt/-hmap d (fn [_ _] (p/cancel t)))
+     #?(:cljs (.observe d (fn [_ _]
+                            (p/cancel t)
+                            (when (p/cancelled? d)
+                              (.handle d (fn [_ _])))))
+        :clj (pt/-hmap d (fn [_ _] (p/cancel t))))
      d)))
 
 (defn put
@@ -215,7 +219,11 @@
                         #(when-let [f (commit h)]
                            (f timeout-value)))]
      (pt/-put port val h)
-     (pt/-hmap d (fn [_ _] (p/cancel t)))
+     #?(:cljs (.observe d (fn [_ _]
+                            (p/cancel t)
+                            (when (p/cancelled? d)
+                              (.handle d (fn [_ _])))))
+        :clj (pt/-hmap d (fn [_ _] (p/cancel t))))
      d)))
 
 #?(:clj

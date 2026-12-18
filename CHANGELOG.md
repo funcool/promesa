@@ -6,6 +6,7 @@
   rejections that never get a rejection handler attached (ClojureScript
   only; on the JVM the handler is stored but not invoked)
   ([#108](https://github.com/funcool/promesa/issues/108))
+- Fix `set-unhandled-rejection-handler!` in optimized ClojureScript builds and retain unhandled-rejection reporting for failed scheduler and timed channel operations whose results are discarded.
 - **Breaking change (ClojureScript):** `promesa.core/finally` callback
   throws now reject the returned promise (with the callback exception on
   a resolved source, with the source exception on a rejected one),
@@ -33,13 +34,12 @@
   observed, while a successful result still waits for every element
   and returns the same ordered values. Remaining elements are not
   cancelled in either mode
+- Preserve third-party thenable assimilation in both ClojureScript `all` modes, while retaining explicit promise factory and resolved-value behavior.
 - Fix ClojureScript falsy rejection reasons (`nil`, `false`, `0`, `""`)
   and falsy throws being silently converted to successful resolutions;
   outcomes are now tracked by promise state across `then`, `fmap`,
   `mcat`, and `race`
-- Fix ClojureScript executor error handling: the current-thread
-  executor actually runs tasks, and `run`/`exec` on CLJS reject with the
-  thrown cause instead of resolving it or swallowing it
+- Fix ClojureScript executor error handling: the current-thread executor actually runs tasks, and `run` rejects with the thrown cause. `exec` is fire-and-forget: synchronous dispatch or inline task failures return a rejected promise, but asynchronous failures follow the executor/runtime's error handling.
 - Fix the global unhandled-rejection handler reporting chains that are
   handled downstream: attaching any reaction now transfers the
   responsibility to the derived promise, which reports exactly once;
@@ -57,10 +57,12 @@
   bindings throw or `recur` is given the wrong number of values; both
   now reject the returned promise, including falsy throws on
   ClojureScript
+- Fix `promesa.core/create` hanging when a JVM executor reports a failed dispatch through a `minimalCompletionStage`.
 - Fix `async-doseq` calling iterator `return()` on success and not
   awaiting asynchronous cleanup on abrupt completion; cleanup failures
   (returned or thrown synchronously) no longer mask the original body
   error or hang the iteration
+- Wait for third-party thenables returned by `async-doseq` cleanup without masking the original body error.
 - Add a one-arity form to `promesa.core/chain` so zero-form threading
   (`p/->`, `p/->>`) returns the coerced promise instead of throwing
 - Fix CSP channel edge cases: putting on a closed channel no longer
@@ -83,6 +85,7 @@
   put outcome and closes the destination with it when `close?` is
   true (`merge` shares the capture but already closed its output
   with the wait failure)
+- Preserve a completed CSP `put` outcome when the JVM thread is already interrupted, while retaining the error path for an interrupted pending put.
 - Fix the async bulkhead permanently losing a permit (starving all
   later tasks) when the underlying executor rejected a queued task:
   the affected `submit` promise now rejects with the executor
@@ -97,6 +100,7 @@
 - Fix `promesa.exec.bulkhead/bulkhead?` throwing NPE for every input;
   it now recognises both bulkhead types created by
   `promesa.exec.bulkhead/create`
+- Restore propagation of inline task exceptions to the caller of the async bulkhead's Java `Executor.execute`, without returning a permit twice.
 - Fix ClojureScript thenable assimilation hanging or throwing
   synchronously when the `then` getter or call throws, a throwing
   completion aborting sibling callbacks queued on the same promise,

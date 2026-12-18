@@ -55,7 +55,7 @@
 
 (declare enqueue-task drain-queue drain-loop)
 
-(deftype Task [bulkhead f inst settler started]
+(deftype Task [bulkhead f inst settler started inline-error]
   clojure.core/Inst
   (inst-ms* [_] inst)
 
@@ -177,7 +177,16 @@
 
   Executor
   (execute [this f]
-    (enqueue-task this f nil))
+    ;; Record only this call's task failure on its caller thread. A
+    ;; queued task may run after this call returns or on another caller.
+    (let [caller (Thread/currentThread)
+          error  (volatile! nil)]
+      (enqueue-task this f nil
+                    (fn [cause]
+                      (when (identical? caller (Thread/currentThread))
+                        (vreset! error cause))))
+      (when-let [cause @error]
+        (throw cause))))
 
   Runnable
   (run [this]
@@ -196,11 +205,14 @@
     (try
       (.execute executor ^Runnable task)
       (catch Throwable cause
-        (when-not (.get ^AtomicBoolean (.-started task))
-          (psm/release semaphore :permits 1)
-          (when-let [settler (.-settler task)]
-            (try (settler cause)
-                 (catch Throwable _ignored))))))))
+        (if (.get ^AtomicBoolean (.-started task))
+          (when-let [inline-error (.-inline-error task)]
+            (inline-error cause))
+          (do
+            (psm/release semaphore :permits 1)
+            (when-let [settler (.-settler task)]
+              (try (settler cause)
+                   (catch Throwable _ignored)))))))))
 
 (defn- drain-loop
   [bulkhead]
@@ -246,29 +258,31 @@
   `settler` is given, a dispatch failure removes the task from the queue
   and settles its promise with the rejection cause instead of throwing;
   without a settler the failure is thrown to the caller after removal."
-  [bulkhead f settler]
-  (let [task (Task. bulkhead f (instant) settler (AtomicBoolean. false))
-        ^BlockingQueue queue (:queue bulkhead)
-        ^Executor executor (:executor bulkhead)
-        timeout (:timeout bulkhead)
-        res     (if timeout
-                  (-offer queue task timeout)
-                  (-offer queue task))]
-    (when-not res
-      (let [size  (.size queue)
-            hint  (str "bulkhead: queue max capacity reached (" (:max-queue bulkhead) ")")
-            props {:type :bulkhead-error
-                   :code :capacity-limit-reached
-                   :size size}]
-        (throw (ex-info hint props))))
-    (try
-      (.execute executor ^Runnable bulkhead)
-      (catch Throwable cause
-        (when (.remove queue task)
-          (when settler
-            (settler cause))
-          (when-not settler
-            (throw cause)))))))
+  ([bulkhead f settler]
+   (enqueue-task bulkhead f settler nil))
+  ([bulkhead f settler inline-error]
+   (let [task (Task. bulkhead f (instant) settler (AtomicBoolean. false) inline-error)
+         ^BlockingQueue queue (:queue bulkhead)
+         ^Executor executor (:executor bulkhead)
+         timeout (:timeout bulkhead)
+         res     (if timeout
+                   (-offer queue task timeout)
+                   (-offer queue task))]
+     (when-not res
+       (let [size  (.size queue)
+             hint  (str "bulkhead: queue max capacity reached (" (:max-queue bulkhead) ")")
+             props {:type :bulkhead-error
+                    :code :capacity-limit-reached
+                    :size size}]
+         (throw (ex-info hint props))))
+     (try
+       (.execute executor ^Runnable bulkhead)
+       (catch Throwable cause
+         (when (.remove queue task)
+           (when settler
+             (settler cause))
+           (when-not settler
+             (throw cause))))))))
 
 (ns-unmap *ns* '->Bulkhead)
 (ns-unmap *ns* 'map->Bulkhead)

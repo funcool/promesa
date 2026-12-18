@@ -371,8 +371,11 @@
             p)))
 
 (defn exec
-  "Run the task in the provided executor, returns `Promise<nil>`. Analogous to
-  the `(.execute executor f)`. Fire and forget."
+  "Dispatch a task without a completion promise. A synchronous submission or
+  inline task failure returns a rejected promise; otherwise the return value is
+  executor-dependent. Asynchronous task failures follow the executor/runtime's
+  error handling, not the return value. Use `run` to observe completion and
+  task failures."
   ([f]
    (try
      (let [f (wrap-bindings f)]
@@ -516,10 +519,13 @@
                       (catch :default cause
                         (pt/-reject! df cause))))
                   ms)]
-         (pt/-hmap df
+         (.observe df
                    (fn [_ c]
                      (when (pimpl/isCancellationError c)
-                       (js/clearTimeout tid))))
+                       (js/clearTimeout tid)
+                       ;; Cancellation is consumed by this timer; a
+                       ;; failed task must remain visible to callers.
+                       (.handle df (fn [_ _])))))
          df))))
 
 (defn scheduled-executor

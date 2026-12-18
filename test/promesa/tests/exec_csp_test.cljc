@@ -674,6 +674,71 @@
        (t/is (identical? cause-b (:cause @failure))))))
 
 #?(:clj
+   (t/deftest completed-put-preserves-interrupt-and-outcome
+     (doseq [cause [nil (java.util.concurrent.CompletionException.
+                         (ex-info "put-failed" {}))]]
+       (let [observed (promise)
+             port     (reify pt/IWriteChannel
+                        (-put [_ _ handler]
+                          (when-let [f (pt/-commit handler)]
+                            (if cause (f false cause) (f true)))
+                          (.interrupt (Thread/currentThread))
+                          nil))
+             thread   (Thread.
+                       (fn []
+                         (try
+                           (let [outcome (#'sp/blocking-put-result port :x)]
+                             (deliver observed [outcome (.isInterrupted (Thread/currentThread))]))
+                           (catch Throwable e
+                             (deliver observed e)))))]
+         (.setDaemon thread true)
+         (.start thread)
+         (let [[outcome interrupted?] (deref observed 2000 [::timeout false])]
+           (if cause
+             (t/is (identical? cause (:error outcome)))
+             (t/is (= {:result true} outcome)))
+           (t/is interrupted?))))))
+
+#?(:clj
+   (t/deftest asynchronously-rejected-put-preserves-raw-cause
+     (let [cause    (java.util.concurrent.CompletionException. (ex-info "put-failed" {}))
+           callback (promise)
+           observed (promise)
+           port     (reify pt/IWriteChannel
+                      (-put [_ _ handler]
+                        (deliver callback (pt/-commit handler))
+                        nil))
+           thread   (Thread. (fn [] (deliver observed (#'sp/blocking-put-result port :x))))]
+       (.setDaemon thread true)
+       (.start thread)
+       (let [f (deref callback 2000 nil)]
+         (t/is (some? f))
+         (when f (f false cause)))
+       (t/is (identical? cause (:error (deref observed 2000 ::timeout)))))))
+
+#?(:clj
+   (t/deftest onto-chan-completed-put-with-interrupt
+     (doseq [close? [true false]]
+       (let [values (atom [])
+             closed (atom [])
+             port   (reify
+                      pt/IWriteChannel
+                      (-put [_ value handler]
+                        (swap! values conj value)
+                        (when-let [f (pt/-commit handler)]
+                          (f true))
+                        (.interrupt (Thread/currentThread))
+                        nil)
+                      pt/ICloseable
+                      (-closed? [_] (boolean (seq @closed)))
+                      (-close [_] (swap! closed conj :normal))
+                      (-close [_ cause] (swap! closed conj cause)))
+             result (sp/onto-chan port [:a :b] close?)]
+         (t/is (nil? (p/await result 2000 ::timeout)))
+         (t/is (= [:a :b] @values))
+         (t/is (= (if close? [:normal] []) @closed))))))
+
+#?(:clj
    (t/deftest onto-chan-put-interrupted-close-or-not
      (doseq [close? [true false]]
        (let [started      (java.util.concurrent.CountDownLatch. 1)

@@ -46,6 +46,8 @@ This executor is used to run the specified function.
 If no executor is provided, the default one is
 used (bound on the `promesa.exec/*default-executor*` dynamic var).
 
+`promesa.exec/exec` dispatches a task without a completion promise. If submission or an inline task throws synchronously, `exec` returns a rejected promise. Otherwise its return value depends on the executor; the built-in JVM executors return `nil`, while the ClojureScript microtask executor may return `undefined`. A later task failure follows the executor and runtime's error handling, such as an uncaught exception or an unhandled native promise rejection, and is not reported through the return value. Use `run` when completion or task failure must be observed.
+
 Also, in both cases, the returned promise is cancellable, so if for
 some reason the function is still not executed, the cancellation will
 prevent the execution. You can cancel a cancellable promise with

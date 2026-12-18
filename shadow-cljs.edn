@@ -5,7 +5,24 @@
  :dev-http {8888 "classpath:public"}
 
  :builds
- {:test
+  {:advanced-smoke
+   {:target :node-script
+    :output-to "target/advanced-smoke.js"
+    :main promesa.tests.advanced-smoke/main}
+
+   :test-main
+   {:target :node-script
+    :output-to "target/test-main.js"
+    :main promesa.tests.main/-main
+    :compiler-options {:warnings {:fn-deprecated false}}}
+
+   :test-main-reporter-fixture
+   {:target :node-script
+    :output-to "target/test-main-reporter-fixture.js"
+    :main promesa.tests.main-reporter-fixture/main
+    :compiler-options {:warnings {:fn-deprecated false}}}
+
+   :test
   {:target :node-test
    :output-to "target/tests.js"
    :output-dir "target/test/"

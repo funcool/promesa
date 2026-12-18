@@ -80,9 +80,11 @@
                                           (f #(pt/-resolve! d %)
                                              #(pt/-reject! d %))
                                           (catch #?(:clj Throwable :cljs :default) e
-                                            (pt/-reject! d e)))))]
+                                            (pt/-reject! d e)))))
+           run-p   #?(:clj run-p :cljs (impl/coerce run-p))]
      (pt/-hmap run-p (fn [_ cause]
-                       (when (pt/-rejected? run-p)
+                       (when #?(:clj (some? cause)
+                                :cljs (pt/-rejected? run-p))
                          (pt/-reject! d cause))))
      d)))
 
@@ -828,7 +830,7 @@
            (fn [~val-sym ~err-sym]
              (if (promesa.core/rejected? ~loop-sym)
                (promesa.core/let [_# (promesa.core/handle
-                                      (promesa.core/promise
+                                      (promesa.impl/coerce
                                        (clojure.core/let [outcome# (try
                                                              [:returned (when-let [ret# (aget ~iterator-sym "return")]
                                                                           (.call ret# ~iterator-sym))]

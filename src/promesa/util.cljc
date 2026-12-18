@@ -6,7 +6,8 @@
 
 (ns promesa.util
   (:refer-clojure :exclude [with-open])
-  (:require [promesa.protocols :as pt])
+  (:require [promesa.protocols :as pt]
+            #?(:cljs [promesa.impl.promise :as pimpl]))
   #?(:clj
      (:import
       java.lang.reflect.Method
@@ -276,7 +277,7 @@
   [handler]
   (let [previous @unhandled-rejection-handler-atom]
     (reset! unhandled-rejection-handler-atom handler)
-    #?(:cljs (js* "goog.getObjectByName('promesa.impl.promise').unhandledRejectionHandler = ~{}" handler))
+    #?(:cljs (pimpl/setUnhandledRejectionHandler handler))
     previous))
 
 (defn unhandled-rejection-handler

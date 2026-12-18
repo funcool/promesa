@@ -540,6 +540,40 @@
                         (t/is (= [] (p/extract a1)))
                         (t/is (= [] (p/extract a2)))
                         (done))))
+          nil))))
+
+#?(:cljs
+   (deftype AllPromiseFactory []
+     pt/IPromiseFactory
+     (-promise [_] (p/resolved :factory))))
+
+#?(:cljs
+   (t/deftest all-assimilates-foreign-thenables
+     (t/async done
+       (let [cause (js/Error. "foreign")
+             resolve-thenable #js {:then (fn [resolve _]
+                                          (js/setTimeout #(resolve :value) 10))}
+             reject-thenable #js {:then (fn [_ reject]
+                                         (js/setTimeout #(reject cause) 10))}
+             wrapped (p/resolved resolve-thenable)
+             factory (AllPromiseFactory.)
+             _       (aset factory "then" (fn [resolve _] (resolve :wrong)))
+             success (mapv #(p/all [resolve-thenable wrapped factory] :fail-fast %) [false true])
+             failed  (mapv #(p/all [reject-thenable] :fail-fast %) [false true])]
+         (doseq [p failed]
+           (p/handle p (fn [_ _] nil)))
+         (t/is (every? p/pending? success))
+         (js/setTimeout
+          (fn []
+            (doseq [p success]
+              (t/is (= :value (first (p/extract p))))
+              (t/is (identical? resolve-thenable (second (p/extract p))))
+              (t/is (= :factory (nth (p/extract p) 2))))
+            (doseq [p failed]
+              (t/is (p/rejected? p))
+              (t/is (identical? cause (p/extract p))))
+            (done))
+          50)
          nil))))
 
 (t/deftest all-fail-fast-false-waits-for-all
@@ -1112,6 +1146,26 @@
                         (done)))))))
 
 #?(:cljs
+   (t/deftest create-with-falsy-foreign-dispatch-rejections
+     (t/async done
+       (let [remaining (atom 2)]
+         (doseq [reason [nil false]]
+           (let [called (atom false)
+                 ex     (reify pt/IExecutor
+                          (-exec! [_ _] nil)
+                          (-run! [_ _] (js/Promise.reject reason))
+                          (-submit! [_ _] nil))
+                 result (p/create (fn [_ _] (reset! called true)) ex)]
+             (p/handle result
+                       (fn [_ cause]
+                         (t/is (p/rejected? result))
+                         (t/is (identical? reason cause))
+                         (t/is (false? @called))
+                         (when (zero? (swap! remaining dec))
+                           (done))))))
+       nil))))
+
+#?(:cljs
    (t/deftest async-doseq-test
      ;; https://github.com/funcool/promesa/issues/150
      (let [s        (atom [])
@@ -1200,6 +1254,39 @@
                        (t/is (= "boom" (ex-message c)))
                        (t/is (true? @cleaned))
                        (done)))))))
+
+#?(:cljs
+   (defn- check-foreign-cleanup-thenables [done]
+       (let [remaining (atom 2)]
+         (doseq [reject? [false true]]
+           (let [boom     (ex-info "body failed" {})
+                 result   (atom nil)
+                 thenable (js-obj "then"
+                                  (fn [resolve reject]
+                                    (js/setTimeout
+                                     (fn []
+                                       (t/is (p/pending? @result))
+                                       (if reject?
+                                         (reject (js/Error. "cleanup failed"))
+                                         (resolve #js {:done true})))
+                                     0)))
+                 iterator (js-obj "next" (fn [] (js/Promise.resolve #js {:done false :value 1}))
+                                  "return" (fn [] thenable))
+                 iterable (js-obj)
+                 _        (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+                 p        (p/async-doseq [x iterable] (throw boom))]
+             (reset! result p)
+             (p/handle p (fn [_ cause]
+                           (t/is (identical? boom cause))
+                           (when (zero? (swap! remaining dec))
+                             (done))))))
+       nil)))
+
+#?(:cljs
+   (t/deftest async-doseq-awaits-foreign-cleanup-thenables
+     (t/async done
+       (check-foreign-cleanup-thenables done)
+       nil)))
 
 #?(:cljs
    (t/deftest async-doseq-cleanup-failure-does-not-mask-error
@@ -1569,6 +1656,59 @@
                         (t/is (identical? cause (p/extract kept-rj)))
                         (done))))
          nil))))
+
+#?(:cljs
+   (t/deftest cljs-exec-fire-and-forget
+     (let [called (atom false)
+           cause (js/Error. "inline")
+           rejected (px/exec :current-thread #(throw cause))
+           submission (js/Error. "submission")
+           executor (reify pt/IExecutor
+                      (-exec! [_ _] (throw submission))
+                      (-run! [_ _] nil)
+                      (-submit! [_ _] nil))
+           failed (binding [px/*default-executor* executor]
+                    (px/exec (constantly nil)))]
+       (t/is (nil? (px/exec :current-thread #(reset! called true))))
+       (t/is @called)
+       (t/is (p/rejected? rejected))
+       (t/is (identical? cause (p/extract rejected)))
+       (t/is (p/rejected? failed))
+       (t/is (identical? submission (p/extract failed)))
+       ;; Mark these rejected promises handled for the global rejection handler.
+       (p/catch rejected (constantly nil))
+       (p/catch failed (constantly nil)))))
+
+#?(:cljs
+   (t/deftest cljs-exec-async-error-isolated
+     (if (aget (.-env js/process) "PROMESA_EXEC_ERROR_CHILD")
+       (t/async done
+         (let [cause (js/Error. "async exec")
+               called (atom false)
+               timeout (js/setTimeout
+                        (fn []
+                          (t/is false "No unhandled rejection observed")
+                          (done))
+                        2000)
+               handler (fn [error _]
+                         (js/clearTimeout timeout)
+                         (t/is @called)
+                         (t/is (identical? cause error))
+                         (done))]
+           (.once js/process "unhandledRejection" handler)
+           (t/is (nil? (px/exec #(reset! called true))))
+           (t/is (nil? (px/exec #(throw cause))))
+           nil))
+       (let [child-process (js/require "child_process")
+             env (js/Object.assign #js {} (.-env js/process)
+                                   #js {:PROMESA_EXEC_ERROR_CHILD "1"})
+             child (.spawnSync child-process (.-execPath js/process)
+                               #js ["--unhandled-rejections=warn"
+                                    (aget (.-argv js/process) 1)
+                                    "--test=promesa.tests.core-test/cljs-exec-async-error-isolated"]
+                               #js {:env env :encoding "utf8" :timeout 10000})]
+         (t/is (= 0 (.-status child))
+               (str "isolated exec test failed: " (.-stdout child) (.-stderr child)))))))
 
 #?(:cljs
    (t/deftest cljs-executor-errors-reject

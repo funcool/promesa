@@ -1,7 +1,50 @@
 (ns promesa.tests.promise-scheduling-test
   (:require
    [cljs.test :as t :include-macros true]
-   [promesa.core :as p]))
+   [promesa.core :as p]
+   [promesa.exec :as px]
+   [promesa.exec.csp :as sp]
+   [promesa.protocols :as pt]
+   [promesa.util :as pu]))
+
+(t/deftest timer-cleanup-does-not-hide-unhandled-rejections
+  (t/async done
+    (let [events (atom [])
+          scheduled-cause (js/Error. "scheduled")
+          channel-cause (js/Error. "channel")
+          put-cause (js/Error. "put")
+          ch (sp/chan)
+          failing-port (reify pt/IWriteChannel
+                         (-put [_ _ handler]
+                           (when-let [complete (pt/-commit handler)]
+                             (complete false put-cause))))
+          _ (sp/close ch channel-cause)
+          _ (pu/set-unhandled-rejection-handler!
+             (fn [cause promise] (swap! events conj [cause promise])))
+          scheduled (px/schedule 0 #(throw scheduled-cause))
+          take-result (sp/take ch 1000)
+          put-result (sp/put failing-port :value 1000)
+          handled-take (sp/take ch 1000)
+          handled (px/schedule 0 #(throw (js/Error. "handled")))
+          cancelled (px/schedule 1000 #(throw (js/Error. "cancelled timer ran")))]
+      (p/catch handled (constantly nil))
+      (p/catch handled-take (constantly nil))
+      (p/cancel cancelled)
+      (js/setTimeout
+       (fn []
+         (try
+           (t/is (= 3 (count @events)))
+           (t/is (some #(and (identical? scheduled-cause (first %))
+                             (identical? scheduled (second %))) @events))
+           (t/is (some #(and (identical? channel-cause (first %))
+                             (identical? take-result (second %))) @events))
+           (t/is (some #(and (identical? put-cause (first %))
+                             (identical? put-result (second %))) @events))
+           (finally
+             (pu/set-unhandled-rejection-handler! nil)
+             (done))))
+       60)
+      nil)))
 
 (t/deftest pending-promise-callbacks-run-after-settlement-returns
   (t/async done

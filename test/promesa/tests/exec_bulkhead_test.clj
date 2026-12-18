@@ -28,6 +28,22 @@
            (px/sleep ms)
            (rand-int 100))))
 
+(defn await-idle
+  [instance permits]
+  (let [^java.util.concurrent.Semaphore semaphore (:semaphore instance)
+        ^java.util.concurrent.BlockingQueue queue (:queue instance)
+        deadline (+ (System/nanoTime)
+                    (.toNanos java.util.concurrent.TimeUnit/SECONDS 5))]
+    (loop []
+      ;; No producer adds work during this wait. Read the queue first:
+      ;; a task removed from it must hold a permit until it completes.
+      (let [stats {:queue (.size queue)
+                   :permits (.availablePermits semaphore)}]
+        (cond
+          (and (zero? (:queue stats)) (= permits (:permits stats))) stats
+          (>= (System/nanoTime) deadline) stats
+          :else (do (Thread/yield) (recur)))))))
+
 ;; (t/deftest basic-operations-submit
 ;;   (let [instance (pbh/create {:permits 1 :type :executor})]
 ;;     (let [res (px/submit instance (timing-fn))]
@@ -168,9 +184,8 @@
         (t/is (.await exited 2 java.util.concurrent.TimeUnit/SECONDS))
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
-        (px/sleep 300)
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
         (t/is (false? @ran))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
         (t/is (= 42 (px/invoke instance (constantly 42) 2000))))
       (finally
         (.countDown release)))))
@@ -216,16 +231,22 @@
           (t/is (pu/execution-exception? v))
           (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v))))
         (t/is (= :c (deref res-c 5000 ::timeout)))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
         ;; Plain execute has no promise to settle, but the permit must return.
         (reset! reject-next true)
-        (let [ran (atom false)]
+        (let [ran (atom false)
+              rejected-again (java.util.concurrent.CountDownLatch. 1)]
+          ;; Observe rejection independently from the result-free task.
+          (add-watch reject-next ::rejected
+                     (fn [_ _ old new]
+                       (when (and old (not new)) (.countDown rejected-again))))
           (.execute ^java.util.concurrent.Executor instance
                     ^Runnable (reify Runnable
                                 (run [_] (reset! ran true))))
-          (px/sleep 300)
-          (t/is (false? @ran))
-          (t/is (= 1 (:permits (pbh/get-stats instance)))))
+          (t/is (.await rejected-again 5 java.util.concurrent.TimeUnit/SECONDS))
+          (remove-watch reject-next ::rejected)
+          (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
+          (t/is (false? @ran)))
         (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
       (finally
         (.countDown release)
@@ -274,13 +295,88 @@
 
 (t/deftest bulkhead-inline-executor-execute-throw-keeps-permit
   (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
-                               :executor (px/current-thread-executor)})]
-    (.execute ^java.util.concurrent.Executor instance
-              ^Runnable (reify Runnable
-                          (run [_] (throw (ex-info "execute-boom" {})))))
+                                :executor (px/current-thread-executor)})
+        cause    (ex-info "execute-boom" {})
+        caught   (try
+                   (.execute ^java.util.concurrent.Executor instance
+                             ^Runnable (reify Runnable
+                                         (run [_] (throw cause))))
+                   (catch Throwable e e))]
+    (t/is (identical? cause caught))
     (t/is (= 1 (:permits (pbh/get-stats instance))))
     (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
     (t/is (= 1 (:permits (pbh/get-stats instance))))))
+
+(t/deftest bulkhead-remains-compatible-with-executors-and-combinators
+  (let [instance (pbh/create {:permits 1 :queue 3 :type :executor
+                              :executor (px/current-thread-executor)})
+        ran      (atom false)]
+    (t/is (instance? java.util.concurrent.Executor instance))
+    (t/is (nil? (px/exec instance #(reset! ran true))))
+    (t/is (true? @ran))
+    (t/is (nil? (deref (px/run instance (fn [])) 2000 ::timeout)))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
+    (t/is (= 43 (px/invoke instance (constantly 43))))
+    (t/is (= 44 (.get (java.util.concurrent.CompletableFuture/supplyAsync
+                       ^java.util.function.Supplier (reify java.util.function.Supplier
+                                                      (get [_] 44))
+                       ^java.util.concurrent.Executor instance)
+                      2 java.util.concurrent.TimeUnit/SECONDS)))
+    (t/is (= 45 (deref (p/then (p/resolved 44) inc instance) 2000 ::timeout)))))
+
+(t/deftest bulkhead-promesa-operations-preserve-body-failure
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                              :executor (px/current-thread-executor)})
+        cause    (ex-info "body failure" {})
+        thrower  #(throw cause)]
+    (doseq [result [(px/run instance thrower) (px/submit instance thrower)]]
+      (t/is (identical? cause (pu/unwrap-exception (pu/try! @result)))))
+    (let [failure (try (px/invoke instance thrower)
+                       (catch java.util.concurrent.ExecutionException e e))]
+      (t/is (identical? cause (.getCause ^java.util.concurrent.ExecutionException failure))))
+    (t/is (= 42 (px/invoke instance (constantly 42))))
+    (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))))
+
+(t/deftest bulkhead-queued-inline-failure-does-not-escape-unrelated-execute
+  (let [instance (pbh/create {:permits 1 :queue 3 :type :executor
+                              :executor (px/current-thread-executor)})
+        events   (atom [])
+        cause    (ex-info "queued-boom" {})]
+    (.execute ^java.util.concurrent.Executor instance
+              ^Runnable
+              (reify Runnable
+                (run [_]
+                  (.execute ^java.util.concurrent.Executor instance
+                            ^Runnable (reify Runnable
+                                        (run [_]
+                                          (swap! events conj :failed)
+                                          (throw cause))))
+                  (.execute ^java.util.concurrent.Executor instance
+                            ^Runnable (reify Runnable
+                                        (run [_] (swap! events conj :later))))
+                  (swap! events conj :outer))))
+    (t/is (= [:outer :failed :later] @events))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))
+    (t/is (= 0 (:queue (pbh/get-stats instance))))))
+
+(t/deftest bulkhead-inline-failure-still-drains-accepted-work
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                              :executor (px/current-thread-executor)})
+        cause    (ex-info "outer-boom" {})
+        ran      (atom false)
+        caught   (try
+                   (.execute ^java.util.concurrent.Executor instance
+                             ^Runnable
+                             (reify Runnable
+                               (run [_]
+                                 (.execute ^java.util.concurrent.Executor instance
+                                           ^Runnable (reify Runnable
+                                                       (run [_] (reset! ran true))))
+                                 (throw cause))))
+                   (catch Throwable e e))]
+    (t/is (identical? cause caught))
+    (t/is (true? @ran))
+    (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))))
 
 (t/deftest bulkhead-inline-drain-large-backlog-completes
   (let [instance (pbh/create {:permits 1 :queue 10000 :type :executor
@@ -307,8 +403,7 @@
         (t/is (= :blocker (deref (deref blocker 5000 ::timeout) 5000 ::timeout)))
         (t/is (= 6000 (count (deref (p/all results) 10000 ::timeout))))
         (t/is (= 6000 @counter))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
-        (t/is (= 0 (:queue (pbh/get-stats instance)))))
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue]))))
       (finally
         (.countDown release)))))
 
@@ -386,8 +481,7 @@
         (let [e (deref future-d 2000 ::timeout)]
           (t/is (instance? java.util.concurrent.ExecutionException e))
           (t/is (instance? java.util.concurrent.RejectedExecutionException (.getCause e))))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
-        (t/is (= 0 (:queue (pbh/get-stats instance))))
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
         (reset! rejecting? false)
         (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
       (finally
@@ -458,12 +552,7 @@
           (t/is (.await second-done 2 java.util.concurrent.TimeUnit/SECONDS))
           (.countDown continue-release)
           (t/is (= :b (deref res-b 2000 ::timeout)))
-          (loop [n 0]
-            (when (and (< n 200) (not= 1 (:permits (pbh/get-stats instance))))
-              (px/sleep 10)
-              (recur (inc n))))
-          (t/is (= 1 (:permits (pbh/get-stats instance))))
-          (t/is (= 0 (:queue (pbh/get-stats instance))))))
+          (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))))
       (finally
         (.countDown release-a)
         (.countDown continue-release)
@@ -488,9 +577,8 @@
         (t/is (p/cancelled? res-b))
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
-        (px/sleep 300)
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
         (t/is (false? @ran))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
         (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
       (finally
         (.countDown release)))))
@@ -513,9 +601,8 @@
         (t/is (p/cancelled? res-b))
         (.countDown release)
         (t/is (= :a (deref res-a 5000 ::timeout)))
-        (px/sleep 300)
+        (t/is (= {:permits 1 :queue 0} (select-keys (await-idle instance 1) [:permits :queue])))
         (t/is (false? @ran))
-        (t/is (= 1 (:permits (pbh/get-stats instance))))
         (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
       (finally
         (.countDown release)))))

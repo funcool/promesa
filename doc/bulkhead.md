@@ -47,12 +47,11 @@ and a body that throws `CancellationException` also surfaces as an
 executor (such as `:current-thread`) the body runs during submission
 itself, so an `invoke` timeout cannot interrupt it while it runs.
 
-Every accepted task settles its promise exactly once. If the
-underlying executor rejects a dispatch — including when queued work
-is dispatched after a permit is released — the affected
-`submit`/`run`/`invoke` call settles rejected with that rejection
-and the permit is returned, instead of losing the permit or leaving
-the promise pending forever.
+For `px/submit`, `px/run`, and `px/invoke`, if the underlying executor rejects a dispatch — including when queued work is dispatched after a permit is released — the affected operation reports that rejection and the permit is returned.
+
+The bulkhead also implements Java `Executor`. An external `CompletableFuture` that uses it as an executor owns its own result; if dispatch of its already-queued `Runnable` is rejected later, the bulkhead cannot complete that external future through the `Executor` interface.
+
+When a direct `Executor.execute` call runs its task inline and that task throws, the exception propagates to that caller. A task already queued may run after its original caller returns, so it cannot report a later failure to that caller.
 
 
 ## Available options

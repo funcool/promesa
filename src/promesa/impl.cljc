@@ -70,9 +70,19 @@
      :cljs
      (impl/coerce v)))
 
+#?(:cljs
+   (defn- all-promise
+     "Honor explicit promise factories, while assimilating thenables
+     that would otherwise be wrapped by the default factory."
+     [v]
+     (if (or (implements? pt/IPromiseFactory v)
+             (some? (aget pt/-promise (goog/typeOf v))))
+       (pt/-promise v)
+       (impl/create v))))
+
 (defn all
   [promises & {:keys [fail-fast] :or {fail-fast false}}]
-  #?(:cljs (-> (impl/all (into-array (map pt/-promise promises)) fail-fast)
+  #?(:cljs (-> (impl/all (into-array (map all-promise promises)) fail-fast)
                (pt/-fmap vec))
      :clj (let [promises (vec (map pt/-promise promises))]
             (if fail-fast
