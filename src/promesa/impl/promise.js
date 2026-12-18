@@ -520,14 +520,32 @@ goog.scope(function() {
   };
 
   self.all = function all (promises) {
-    return promises.reduce((acc, p) => {
-      return acc.then((results) => {
-        return self.coerce(p).fmap((v) => {
-          results.push(v);
-          return results;
-        });
+    const deferred = self.deferred();
+    const results = new Array(promises.length);
+    let pending = promises.length;
+    if (pending === 0) {
+      deferred.resolve(results);
+      return deferred;
+    }
+    // Attach a reaction to every element synchronously (like
+    // Promise.all and race): lazily attaching after earlier elements
+    // settle would let already-rejected elements pass their
+    // unhandled check before being marked handled.
+    promises.forEach((item, index) => {
+      const coerced = self.coerce(item);
+      coerced.handle((v, c) => {
+        if (coerced[STATE] === REJECTED) {
+          deferred.reject(c);
+        } else {
+          results[index] = v;
+          pending -= 1;
+          if (pending === 0) {
+            deferred.resolve(results);
+          }
+        }
       });
-    }, self.resolved([]));
+    });
+    return deferred;
   };
 
   self.create = function create (promise) {

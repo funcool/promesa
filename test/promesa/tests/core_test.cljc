@@ -1131,6 +1131,31 @@
           20)))))
 
 #?(:cljs
+   (t/deftest all-handled-rejections-do-not-report
+     (let [reports (atom [])
+           _       (pu/set-unhandled-rejection-handler!
+                    (fn [cause _] (swap! reports conj cause)))
+           r1      (p/all [(p/rejected (ex-info "err-first" {})) (p/resolved 1)])
+           _       (p/catch r1 (constantly nil))
+           r2      (p/all [(p/resolved 1) (p/rejected (ex-info "err-second" {}))])
+           _       (p/catch r2 (constantly nil))
+           r3      (p/all [(p/resolved 1) (ex-info "err-bare" {})])
+           _       (p/catch r3 (constantly nil))]
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (t/is (p/rejected? r1))
+            (t/is (= "err-first" (ex-message (p/extract r1))))
+            (t/is (p/rejected? r2))
+            (t/is (= "err-second" (ex-message (p/extract r2))))
+            (t/is (p/rejected? r3))
+            (t/is (= "err-bare" (ex-message (p/extract r3))))
+            (t/is (empty? @reports))
+            (pu/set-unhandled-rejection-handler! nil)
+            (done))
+          20)))))
+
+#?(:cljs
    (t/deftest native-promise-coerce
      (let [p1 (js/Promise. (fn [resolve reject]
                              (px/schedule! 100 #(resolve 1))))
