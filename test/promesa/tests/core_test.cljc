@@ -1110,6 +1110,63 @@
          nil))))
 
 #?(:cljs
+   (t/deftest finally-throw-does-not-orphan-siblings
+     (t/async done
+       (let [d  (p/deferred)
+             f1 (p/finally d (fn [_ _] (throw (ex-info "cleanup" {}))))
+             s1 (p/then d inc)]
+         (p/resolve! d 1)
+         (->> (p/wait-all f1 s1)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? f1))
+                        (t/is (= "cleanup" (ex-message (p/extract f1))))
+                        (t/is (p/resolved? s1))
+                        (t/is (= 2 (p/extract s1)))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest finally-callback-throw-semantics
+     (t/async done
+       (let [ok (p/finally (p/resolved 1)
+                           (fn [_ _] (throw (ex-info "cb" {}))))
+             ko (p/finally (p/rejected (ex-info "src" {}))
+                           (fn [_ _] (throw (ex-info "cb2" {}))))]
+         (->> (p/wait-all ok ko)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? ok))
+                        (t/is (= "cb" (ex-message (p/extract ok))))
+                        (t/is (p/rejected? ko))
+                        (t/is (= "src" (ex-message (p/extract ko))))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest js-finally-semantics
+     (t/async done
+       (let [source    (p/resolved 1)
+             rejected  (.finally source (fn []
+                                          (js/Promise.reject (js/Error. "js-cb"))))
+             preserved (.finally (p/resolved 2) (fn []
+                                                  (js/Promise.resolve nil)))
+             kept      (.finally (p/rejected (ex-info "src" {})) (fn [] nil))
+             superseded (.finally (p/rejected (ex-info "src2" {}))
+                                  (fn [] (throw (js/Error. "cb-supersedes"))))]
+         (->> (p/wait-all rejected preserved kept superseded)
+              (p/fnly (fn [_ _]
+                        (t/is (not (identical? rejected source)))
+                        (t/is (p/rejected? rejected))
+                        (t/is (= "js-cb" (ex-message (p/extract rejected))))
+                        (t/is (p/resolved? preserved))
+                        (t/is (= 2 (p/extract preserved)))
+                        (t/is (p/rejected? kept))
+                        (t/is (= "src" (ex-message (p/extract kept))))
+                        (t/is (p/rejected? superseded))
+                        (t/is (= "cb-supersedes" (ex-message (p/extract superseded))))
+                        (done))))
+         nil))))
+
+#?(:cljs
    (t/deftest do-expr-with-catch
      (t/async done
        (->> (p/do (throw (ex-info "test" {})))

@@ -81,18 +81,15 @@ goog.scope(function() {
     }
 
     finally (f) {
-      this[QUEUE].push({
-        type: RESOLVE_TYPE_FLATTEN,
-        resolve: (value) => f(),
-        reject: (cause) => f(),
-        complete: (value, cause) => null,
-        // metadata: {
-        //   origin: goog.getUid(this),
-        //   dest: goog.getUid(this)
-        // }
-      });
-
-      return this;
+      if (!isFunction(f)) {
+        throw new TypeError("finally callback is not a function");
+      }
+      // Standard JS finally: wait for the callback result, then
+      // restore the original outcome unless the callback throws or
+      // returns a rejected promise, which supersedes it.
+      return this.then(
+        (value) => self.coerce(f()).fmap(() => value),
+        (cause) => self.coerce(f()).fmap(() => { throw cause; }));
     }
 
     fmap (resolve, reject) {
@@ -400,7 +397,12 @@ goog.scope(function() {
       //             "rvalue:", fmtValue(rvalue),
       //             "type:", task.type);
 
-      resolveTask(task, state, rvalue);
+      try {
+        resolveTask(task, state, rvalue);
+      } catch (e) {
+        // A throwing completion (e.g. a user `handle` callback) must
+        // not abort the remaining tasks in this settlement batch.
+      }
     }
   }
 

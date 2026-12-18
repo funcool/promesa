@@ -123,8 +123,20 @@
        ([it f e] (.fbind it pt/-promise #(f %))))
 
      (-fnly
-       ([it f] (.handle it f) it)
-       ([it f executor] (.handle it f) it))
+       ([it f]
+        (let [d (impl/deferred)]
+          (.handle it (fn [v c]
+                        (if (.isRejected it)
+                          (do (try (f nil c)
+                                   (catch :default _ignored))
+                              (.reject d c))
+                          (try (f v nil)
+                               (.resolve d v)
+                               (catch :default e
+                                 (.reject d e))))))
+          d))
+       ([it f executor]
+        (pt/-fnly it f)))
 
      (-then
        ([it f] (.then it #(f %)))
