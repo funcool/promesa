@@ -365,23 +365,33 @@
   ([from to close?]
    #?(:clj
       (go-loop []
-        (let [v (take! from)]
-          (if (nil? v)
-            (if close? (pt/-close to))
-            (if (put! to v)
-              (recur)))))
+        (let [outcome (try
+                        (let [v (take! from)]
+                          (if (nil? v)
+                            {:done true}
+                            {:put (put! to v)}))
+                        (catch Throwable cause
+                          {:error cause}))]
+          (cond
+            (:error outcome) (when close? (pt/-close to (:error outcome)))
+            (:done outcome) (when close? (pt/-close to))
+            (:put outcome) (recur))))
+
       :cljs
-      (p/loop []
-        (->> (take from)
-             (p/mcat (fn [v]
-                       (if (nil? v)
-                         (do
-                           (when close? (pt/-close to))
-                           (p/resolved nil))
-                         (->> (put to v)
-                              (p/map (fn [res]
-                                       (when res
-                                         (p/recur)))))))))))
+      (let [loop-p (p/loop []
+                       (->> (take from)
+                            (p/mcat (fn [v]
+                                      (if (nil? v)
+                                        (do
+                                          (when close? (pt/-close to))
+                                          (p/resolved nil))
+                                        (->> (put to v)
+                                             (p/map (fn [res]
+                                                      (when res
+                                                        (p/recur))))))))))]
+        (p/handle loop-p (fn [_ c]
+                           (when (and close? (p/rejected? loop-p))
+                             (pt/-close to c))))))
 
    to))
 
@@ -395,22 +405,31 @@
   ([ch coll close?]
    #?(:clj
       (go-loop [coll (seq coll)]
-        (if (and coll (put! ch (first coll)))
-          (recur (next coll))
-          (when close?
-            (close ch))))
+        (let [outcome (try
+                        (if (and coll (put! ch (first coll)))
+                          {:next (next coll)}
+                          {:done true})
+                        (catch Throwable cause
+                          {:error cause}))]
+          (cond
+            (:error outcome) (when close? (close ch (:error outcome)))
+            (:next outcome) (recur (:next outcome))
+            :else (when close? (close ch)))))
 
       :cljs
-      (->> (p/loop [items (seq coll)]
-             (when items
-               (->> (put ch (first items))
-                    (p/fmap (fn [res]
-                              (if res
-                                (p/recur (next items))
-                                (p/recur nil)))))))
-           (p/fnly (fn [_ _]
-                     (when close?
-                       (pt/-close ch))))))))
+      (let [loop-p (p/loop [items (seq coll)]
+                       (when items
+                         (->> (put ch (first items))
+                              (p/fmap (fn [res]
+                                        (if res
+                                          (p/recur (next items))
+                                          (p/recur nil)))))))]
+        (p/handle loop-p
+          (fn [_ c]
+            (when close?
+              (if (p/rejected? loop-p)
+                (pt/-close ch c)
+                (pt/-close ch)))))))))
 
 (defn onto-chan!
   "Puts the contents of coll into the supplied channel.
@@ -455,31 +474,49 @@
 
      #?(:clj
         (go-loop []
-          (let [v (take! ch)]
-            (if (nil? v)
-              (pt/-close mx)
-              (do
-                (p/join
-                 (p/wait-all* (for [ch (keys @state)]
-                                (->> (put ch v)
-                                     (p/fnly (fn [v _]
-                                               (when-not v
-                                                 (pt/-untap mx ch))))))))
-                (recur)))))
+          (let [outcome (try
+                          (let [v (take! ch)]
+                            (if (nil? v)
+                              {:done true}
+                              (do
+                                (p/join
+                                 (p/wait-all* (for [ch (keys @state)]
+                                                (->> (put ch v)
+                                                     (p/fnly (fn [v _]
+                                                               (when-not v
+                                                                 (pt/-untap mx ch))))))))
+                                {:next true})))
+                          (catch Throwable cause
+                            {:error cause}))]
+            (cond
+              (:error outcome) (->> @state
+                                    (filter (comp true? peek))
+                                    (run! (fn [[ch _close?]]
+                                            (pt/-close ch (:error outcome)))))
+              (:done outcome) (pt/-close mx)
+              :else (recur))))
+
         :cljs
-        (p/loop []
-          (->> (take ch)
-               (p/mcat (fn [v]
-                         (if (nil? v)
-                           (do
-                             (pt/-close mx)
-                             (p/resolved nil))
-                           (->> (p/wait-all* (for [ch (-> @state keys vec)]
-                                               (->> (put ch v)
-                                                    (p/fnly (fn [v _]
-                                                              (when-not v
-                                                                (pt/-untap mx ch)))))))
-                                (p/fmap (fn [_] (p/recur))))))))))
+        (let [loop-p (p/loop []
+                         (->> (take ch)
+                              (p/mcat (fn [v]
+                                        (if (nil? v)
+                                          (do
+                                            (pt/-close mx)
+                                            (p/resolved nil))
+                                          (->> (p/wait-all* (for [ch (-> @state keys vec)]
+                                                              (->> (put ch v)
+                                                                   (p/fnly (fn [v _]
+                                                                             (when-not v
+                                                                               (pt/-untap mx ch)))))))
+                                               (p/fmap (fn [_] (p/recur)))))))))]
+          (p/handle loop-p
+            (fn [_ c]
+              (when (p/rejected? loop-p)
+                (->> @state
+                     (filter (comp true? peek))
+                     (run! (fn [[ch _close?]]
+                             (pt/-close ch c)))))))))
 
 
 
@@ -642,12 +679,19 @@
   [chs & {:as opts}]
   (let [out (chan opts)]
     (go-loop [cs (vec chs)]
-      (if (pos? (count cs))
-        (let [[v c] (alts! cs)]
-          (if (nil? v)
-            (recur (filterv #(not= c %) cs))
-            (do
-              (put! out v)
-              (recur cs))))
-        (close out)))
+      (let [outcome (try
+                      (if (pos? (count cs))
+                        (let [[v c] (alts! cs)]
+                          (if (nil? v)
+                            {:next (filterv #(not= c %) cs)}
+                            (do
+                              (put! out v)
+                              {:next cs})))
+                        {:done true})
+                      (catch Throwable cause
+                        {:error cause}))]
+        (cond
+          (:error outcome) (close out (:error outcome))
+          (:done outcome) (close out)
+          :else (recur (:next outcome)))))
     out)))

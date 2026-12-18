@@ -311,6 +311,86 @@
                         (t/is (sp/closed? ch))
                         (done))))))))
 
+(defn- innermost-cause
+  [e]
+  #?(:clj (loop [e e]
+            (if (instance? java.util.concurrent.ExecutionException e)
+              (recur (ex-cause e))
+              e))
+     :cljs e))
+
+(t/deftest pipe-propagates-source-error
+  (let [ch1 (sp/chan :buf 2)
+        ch2 (sp/chan :buf 2)]
+    (sp/pipe ch1 ch2)
+    (sp/offer ch1 :a)
+    (sp/close ch1 (ex-info "pipe-boom" {}))
+    #?(:clj
+       (do
+         (t/is (= :a (sp/take! ch2 2000 ::timeout)))
+         (t/is (= "pipe-boom" (ex-message (innermost-cause (p/await (sp/take ch2) 2000 ::timeout)))))
+         (t/is (sp/closed? ch2)))
+       :cljs
+       (t/async done
+         (->> (sp/take ch2)
+              (p/mcat (fn [v]
+                        (t/is (= :a v))
+                        (sp/take ch2)))
+              (p/fnly (fn [_ c]
+                          (t/is (= "pipe-boom" (ex-message c)))
+                          (t/is (sp/closed? ch2))
+                          (done))))
+         nil))))
+
+(t/deftest mult-propagates-source-error
+  (let [src  (sp/chan :buf 2)
+        dest (sp/chan :buf 2)
+        m    (sp/mult* src)]
+    (sp/tap m dest)
+    #?(:clj
+       (do
+         (sp/>! src :a)
+         (t/is (= :a (sp/take! dest 2000 ::timeout)))
+         (sp/close src (ex-info "mult-boom" {}))
+         (t/is (= "mult-boom" (ex-message (innermost-cause (p/await (sp/take dest) 2000 ::timeout)))))
+         (t/is (sp/closed? dest)))
+       :cljs
+       (t/async done
+         (->> (sp/put src :a)
+              (p/mcat (fn [_] (sp/take dest)))
+              (p/mcat (fn [v]
+                        (t/is (= :a v))
+                        (sp/close src (ex-info "mult-boom" {}))
+                        (p/delay 50)))
+              (p/mcat (fn [_] (sp/take dest)))
+              (p/fnly (fn [_ c]
+                          (t/is (= "mult-boom" (ex-message c)))
+                          (t/is (sp/closed? dest))
+                          (done))))
+         nil))))
+
+(t/deftest onto-chan-propagates-failure
+  (let [ch (sp/chan :buf 3)
+        rs (sp/onto-chan ch [:a nil :b])]
+    #?(:clj
+       (do
+         (t/is (= :a (sp/take! ch 2000 ::timeout)))
+         (t/is (= "Can't put nil on channel" (ex-message (innermost-cause (p/await (sp/take ch) 2000 ::timeout)))))
+         (t/is (sp/closed? ch))
+         (t/is (nil? (p/await rs 2000 ::timeout))))
+       :cljs
+       (t/async done
+         (->> rs
+              (p/mcat (fn [_] (sp/take ch)))
+              (p/mcat (fn [v]
+                        (t/is (= :a v))
+                        (sp/take ch)))
+              (p/fnly (fn [_ c]
+                          (t/is (= "Can't put nil on channel" (ex-message c)))
+                          (t/is (sp/closed? ch))
+                          (done))))
+         nil))))
+
 (t/deftest operations-with-mult
   (let [mch (sp/mult)]
     #?(:clj
@@ -341,6 +421,17 @@
                           (t/is (= :b (sp/poll ch3)))))
                 (p/fnly done)))))))
 
+
+#?(:clj
+   (t/deftest merge-propagates-source-error
+     (let [ch1 (sp/chan :buf 2)
+           ch2 (sp/chan :buf 2)
+           out (sp/merge [ch1 ch2])]
+       (sp/offer ch1 :a)
+       (sp/close ch1 (ex-info "merge-boom" {}))
+       (t/is (= :a (sp/take! out 2000 ::timeout)))
+       (t/is (= "merge-boom" (ex-message (innermost-cause (p/await (sp/take out) 2000 ::timeout)))))
+       (t/is (sp/closed? out)))))
 
 #?(:clj
    (t/deftest merge-operation
