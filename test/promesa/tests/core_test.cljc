@@ -783,6 +783,16 @@
        (t/is (pu/execution-exception? v2))
        (t/is (instance? AssertionError (ex-cause v2))))))
 
+#?(:clj
+   (t/deftest create-with-shutdown-executor-rejects
+     (let [ex (px/cached-executor)]
+       (.shutdown ^java.util.concurrent.ExecutorService ex)
+       (let [p1 (p/create (fn [resolve _] (resolve 1)) ex)
+             v1 (p/await p1 2000 ::timeout)]
+         (t/is (p/rejected? p1))
+         (t/is (pu/execution-exception? v1))
+         (t/is (instance? java.util.concurrent.RejectedExecutionException (ex-cause v1)))))))
+
 (t/deftest loop-and-recur
   (let [p1 (p/loop [a (p/delay 50 0)]
              (if (= a 5)

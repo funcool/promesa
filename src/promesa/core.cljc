@@ -74,13 +74,16 @@
          (pt/-reject! d e)))
      d))
   ([f executor]
-   (c/let [d (impl/deferred)]
-     (exec/run executor (fn []
-                          (try
-                            (f #(pt/-resolve! d %)
-                               #(pt/-reject! d %))
-                            (catch #?(:clj Throwable :cljs :default) e
-                              (pt/-reject! d e)))))
+   (c/let [d       (impl/deferred)
+           run-p   (exec/run executor (fn []
+                                        (try
+                                          (f #(pt/-resolve! d %)
+                                             #(pt/-reject! d %))
+                                          (catch #?(:clj Throwable :cljs :default) e
+                                            (pt/-reject! d e)))))]
+     (pt/-fnly run-p (fn [_ _]
+                       (when (pt/-rejected? run-p)
+                         (pt/-reject! d (pt/-extract run-p)))))
      d)))
 
 (defn promise?
