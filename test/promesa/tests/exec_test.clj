@@ -97,6 +97,26 @@
                   (px/submit :same-thread handler))]
     (t/is (= @result 12))))
 
+(t/deftest wrap-bindings-captures-frame-on-same-thread
+  ;; binding-conveyor-fn semantics replace the whole thread frame, which
+  ;; clobbers an enclosing `binding` pop on the same thread (standard
+  ;; clojure.core behavior too). Run wrap+invoke on one dedicated thread
+  ;; and capture the observed value before that pop.
+  (let [result (promise)
+        thread (Thread.
+                (fn []
+                  (let [wrapped (binding [*context* ::captured]
+                                  (px/wrap-bindings (fn [] *context*)))
+                        seen    (atom nil)]
+                    (try
+                      (binding [*context* ::other]
+                        (reset! seen (wrapped)))
+                      (catch IllegalStateException _))
+                    (deliver result @seen))))]
+    (.start thread)
+    (.join thread 5000)
+    (t/is (= ::captured @result))))
+
 (t/deftest invoke-1
   (let [context (reify
                   java.util.concurrent.Executor

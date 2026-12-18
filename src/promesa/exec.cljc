@@ -177,36 +177,47 @@
      @default-scheduler
      (pu/maybe-deref scheduler))))
 
-;; A modified version of clojure.core/binding-conveyor-fn that does
-;; not resets the var binding frame if the callback is executed in the
-;; same thread as where the frame was taken from. This fixes the issue
-;; then a SAME_THREAD executor is used.
+;; Like clojure.core/binding-conveyor-fn, but restores the previous
+;; frame after the call: clone the current frame, reset it whenever
+;; the wrapped function runs (including later on the same thread
+;; under different bindings), then restore the saved frame object so
+;; same-thread synchronous execution stays compatible with enclosing
+;; binding scopes.
 #?(:clj
    (defn- binding-conveyor-fn
      [f]
-     (let [frame  (clojure.lang.Var/cloneThreadBindingFrame)
-           thread (Thread/currentThread)]
+     (let [frame (clojure.lang.Var/cloneThreadBindingFrame)]
        (fn
          ([]
-          (when-not (identical? thread (Thread/currentThread))
-            (clojure.lang.Var/resetThreadBindingFrame frame))
-          (f))
+          (let [prev (clojure.lang.Var/getThreadBindingFrame)]
+            (clojure.lang.Var/resetThreadBindingFrame frame)
+            (try (f)
+                 (finally
+                   (clojure.lang.Var/resetThreadBindingFrame prev)))))
          ([x]
-          (when-not (identical? thread (Thread/currentThread))
-            (clojure.lang.Var/resetThreadBindingFrame frame))
-          (f x))
+          (let [prev (clojure.lang.Var/getThreadBindingFrame)]
+            (clojure.lang.Var/resetThreadBindingFrame frame)
+            (try (f x)
+                 (finally
+                   (clojure.lang.Var/resetThreadBindingFrame prev)))))
          ([x y]
-          (when-not (identical? thread (Thread/currentThread))
-            (clojure.lang.Var/resetThreadBindingFrame frame))
-          (f x y))
+          (let [prev (clojure.lang.Var/getThreadBindingFrame)]
+            (clojure.lang.Var/resetThreadBindingFrame frame)
+            (try (f x y)
+                 (finally
+                   (clojure.lang.Var/resetThreadBindingFrame prev)))))
          ([x y z]
-          (when-not (identical? thread (Thread/currentThread))
-            (clojure.lang.Var/resetThreadBindingFrame frame))
-          (f x y z))
+          (let [prev (clojure.lang.Var/getThreadBindingFrame)]
+            (clojure.lang.Var/resetThreadBindingFrame frame)
+            (try (f x y z)
+                 (finally
+                   (clojure.lang.Var/resetThreadBindingFrame prev)))))
          ([x y z & args]
-          (when-not (identical? thread (Thread/currentThread))
-            (clojure.lang.Var/resetThreadBindingFrame frame))
-          (apply f x y z args))))))
+          (let [prev (clojure.lang.Var/getThreadBindingFrame)]
+            (clojure.lang.Var/resetThreadBindingFrame frame)
+            (try (apply f x y z args)
+                 (finally
+                   (clojure.lang.Var/resetThreadBindingFrame prev)))))))))
 
 #?(:clj
    (defn- binding-conveyor-wrapper

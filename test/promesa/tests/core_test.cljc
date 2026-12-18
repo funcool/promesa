@@ -770,6 +770,19 @@
                          (t/is (= 6 v))
                          (done)))))))
 
+#?(:clj
+   (t/deftest create-with-executor-rejects-on-error
+     (let [p1 (p/create (fn [_ _] (throw (AssertionError. "boom"))) :cached)
+           p2 (p/create (fn [_ _] (throw (AssertionError. "boom"))))
+           v1 (p/await p1 2000 ::timeout)
+           v2 (p/await p2 2000 ::timeout)]
+       (t/is (p/rejected? p1))
+       (t/is (pu/execution-exception? v1))
+       (t/is (instance? AssertionError (ex-cause v1)))
+       (t/is (p/rejected? p2))
+       (t/is (pu/execution-exception? v2))
+       (t/is (instance? AssertionError (ex-cause v2))))))
+
 (t/deftest loop-and-recur
   (let [p1 (p/loop [a (p/delay 50 0)]
              (if (= a 5)
@@ -790,6 +803,34 @@
                         (t/is (= 5 v1))
                         (t/is (= 5 v2))
                         (done))))))))
+
+
+(t/deftest loop-failures-reject
+  (let [init  (p/loop [x (throw (ex-info "init" {}))] x)
+        arity (p/loop [x 1] (p/recur 1 2))]
+    #?(:clj
+       (let [v1 (p/await init 2000 ::timeout)
+             v2 (p/await arity 2000 ::timeout)]
+         (t/is (p/rejected? init))
+         (t/is (= "init" (ex-message (ex-cause v1))))
+         (t/is (p/rejected? arity))
+         (t/is (= "loop recur arity mismatch" (ex-message (ex-cause v2))))
+         (t/is (= {:expected 1 :actual 2}
+                  (select-keys (ex-data (ex-cause v2)) [:expected :actual]))))
+       :cljs
+       (t/async done
+         (->> (p/wait-all init arity)
+              (p/fnly (fn [_ _]
+                        (t/is (p/rejected? init))
+                        (t/is (= "init" (ex-message (p/extract init))))
+                        (t/is (p/rejected? arity))
+                        (t/is (= "loop recur arity mismatch"
+                                 (ex-message (p/extract arity))))
+                        (t/is (= {:expected 1 :actual 2}
+                                 (select-keys (ex-data (p/extract arity))
+                                              [:expected :actual])))
+                        (done))))
+         nil))))
 
 
 ;; --- Threading tests

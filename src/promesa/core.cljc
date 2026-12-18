@@ -79,7 +79,7 @@
                           (try
                             (f #(pt/-resolve! d %)
                                #(pt/-reject! d %))
-                            (catch #?(:clj Exception :cljs :default) e
+                            (catch #?(:clj Throwable :cljs :default) e
                               (pt/-reject! d e)))))
      d)))
 
@@ -664,6 +664,7 @@
           tsym  (gensym "loop-fn-")
           res-s (gensym "res-")
           err-s (gensym "err-")
+          ign-s (gensym "ignored-")
           rej-s (gensym "reject-fn-")
           rsv-s (gensym "resolve-fn-")]
     `(create
@@ -672,23 +673,34 @@
                         (c/->> (promesa.core/let [~@(c/mapcat (fn [nsym] [nsym nsym]) names)] ~@body)
                                (promesa.core/fnly
                                 (fn [~res-s ~err-s]
-                                  ;; (prn "result" res# err#)
                                   (if (some? ~err-s)
                                     (~rej-s ~err-s)
                                     (if (recur? ~res-s)
-                                      (do
-                                        (promesa.exec/run
-                                          :vthread
-                                          ~(if (seq names)
-                                             `(fn [] (apply ~tsym (:bindings ~res-s)))
-                                             tsym))
-                                        nil)
+                                      (if (= (count (:bindings ~res-s)) ~(count names))
+                                        (do
+                                          (promesa.core/fnly
+                                           (fn [~ign-s ~err-s]
+                                             (when ~err-s
+                                               (~rej-s ~err-s)))
+                                           (promesa.exec/run
+                                            :vthread
+                                            ~(if (seq names)
+                                               `(fn [] (apply ~tsym (:bindings ~res-s)))
+                                               tsym)))
+                                          nil)
+                                        (~rej-s (ex-info "loop recur arity mismatch"
+                                                         {:expected ~(count names)
+                                                          :actual (count (:bindings ~res-s))})))
                                       (~rsv-s ~res-s)))))))]
-          (promesa.exec/run
+          (promesa.core/fnly
+           (fn [~ign-s ~err-s]
+             (when ~err-s
+               (~rej-s ~err-s)))
+           (promesa.exec/run
             :vthread
             ~(if (seq names)
                `(fn [] (~tsym ~@fvals))
-               tsym)))))))
+               tsym))))))))
 
 (defmacro recur
   [& args]
