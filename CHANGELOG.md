@@ -65,6 +65,15 @@
 - Fix ClojureScript thenable assimilation hanging or throwing
   synchronously when the `then` getter or call throws, and a throwing
   completion aborting sibling callbacks queued on the same promise
+- Fix `promesa.core/create` with an executor hanging when the
+  submission itself fails (for example a shut-down executor), and
+  `promesa.core/loop` misreading falsy throws on ClojureScript as
+  successes instead of rejecting
+- Fix ClojureScript `promesa.core/all` still reporting handled
+  results as unhandled rejections by attaching element reactions
+  eagerly like `Promise.all`
+- Fix cancelled queued async-bulkhead `submit`/`run` tasks still
+  executing their bodies when a permit frees
 - Tooling: `promesa.tests.main` now runs every test namespace for the
   platform and exits non-zero on errors as well as failures
 

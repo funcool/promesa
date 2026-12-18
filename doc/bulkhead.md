@@ -49,11 +49,11 @@ Additionally to the executor interface, it also implemens the new
 `IInvokable` protocol, so you can execute a synchronous call
 (independently of the final bulkhead implementation) thanks to the
 `px/invoke` helper. On both implementations `invoke` runs the task
-as a `FutureTask` on the resolved executor and waits for it: the
-invoke duration bounds execution (interrupting the task on timeout),
-and task failures surface as `ExecutionException`. On the `sync`
-bulkhead the permit gate is acquired inside the worker, so the
-configured `:timeout` still bounds semaphore acquisition there.
+on the resolved executor and waits for it: the invoke duration
+bounds execution (interrupting the task on timeout), and task
+failures surface as `ExecutionException`. On the `sync` bulkhead
+the permit gate is acquired inside the worker, so the configured
+`:timeout` still bounds semaphore acquisition there.
 
 NOTE: The `:sync` bulkhead works fine with JVM virtual threads.
 
