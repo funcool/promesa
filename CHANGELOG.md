@@ -11,6 +11,10 @@
   `doseq`) to sequentially iterate JavaScript async iterables in
   ClojureScript, with `for await`-style iterator cleanup on errors
   ([#150](https://github.com/funcool/promesa/issues/150))
+- Tooling: the build now reads the canonical version from the `VERSION`
+  file (published Maven version is `<VERSION>-<git rev count>`), and
+  `scripts/release.sh` automates tagging, Clojars publishing and the
+  README install snippet
 
 
 ## Version 12.0.2
