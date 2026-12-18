@@ -17,6 +17,11 @@
   instead of rejecting with the recovered value
   ([#172](https://github.com/funcool/promesa/issues/172),
   [#176](https://github.com/funcool/promesa/issues/176))
+- Fix ClojureScript promise settlement scheduling: callbacks queued on a
+  pending promise now run after `resolve()`/`reject()` returns instead of
+  synchronously inside it (Promises/A+ 2.2.4), so arbitrarily long `then`
+  chains settle without overflowing the stack
+  ([#175](https://github.com/funcool/promesa/issues/175))
 
 
 ## Version 12.0.1

@@ -27,7 +27,7 @@
 ## Gotchas (verified locally, 2026-12-18)
 
 - `promesa.tests.main` only requires `core-test`, so the documented JVM command silently skips the exec/bulkhead/CSP suites (54 tests) — use the “All JVM tests” command above when a change touches `promesa.exec*`.
-- The CLJS suite currently compiles but `node target/tests.js` dies inside `core-test` with `TypeError: expected thenable` from `promise.js:372`; recheck on a clean tree before blaming your change (JVM all-tests and `bb test:bb` passed: 92 and 68 tests).
+- The CLJS whole-suite run (`node target/tests.js`) currently dies mid-run with an uncaught `TypeError: expected thenable` from `promise.js`, even though every `core-test` var passes when run individually (`node target/tests.js --test=promesa.tests.core-test/<var>`): it is cross-test pollution from an unhandled rejection surfacing in a later test's microtasks, pre-existing and unrelated to recent `promise.js` fixes — verify CLJS changes per-var until that is addressed (JVM all-tests and `bb test:bb` passed: 99 and 68 tests).
 - The `:dev` alias in `deps.edn` pins several deps as `RELEASE` (shadow-cljs, rebel-readline, tools.namespace), so resolution is non-reproducible; on this machine (Java 27) fresh `RELEASE` metadata resolution crashed tools.deps, and pinning concrete versions via `-Sdeps` worked around it. CI (`.github/workflows/test.yml`, the source of truth for the three suites) runs JVM on Java 11/21/25 and CLJS on Java 25 + Node 24.
 - Base `deps.edn` has only `:paths ["src"]` (zero runtime deps); all test/dev deps and the `test`/`dev` paths live in the `:dev` alias, so tests need `-M:dev`.
 - JVM namespaces set `*warn-on-reflection*` to true — keep new JVM code reflection-free/type-hinted.
