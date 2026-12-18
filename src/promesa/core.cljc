@@ -769,13 +769,51 @@
                (fn [_# _#]
                  ~@(c/map bind-value resets)))))))
 
+(defmacro async-doseq
+  "Sequentially iterate over a JavaScript async iterable (only supported
+  in ClojureScript), like `doseq` but pulling each value from the
+  `Symbol.asyncIterator` of the iterable.
+
+  The body is awaited between iterations, so async bodies run one value
+  at a time. Returns a promise resolved to `nil` when the iterator is
+  exhausted. On abrupt completion (for example when the body throws)
+  the iterator's `return` method is called when present, mirroring
+  `for await` cleanup semantics."
+  [[binding iterable] & body]
+  (when-not (:ns &env)
+    (throw (ex-info "async-doseq is only supported in ClojureScript" {})))
+  (c/let [iterable-sym (gensym "iterable-")
+          iterator-sym (gensym "iterator-")
+          result-sym   (gensym "result-")
+          val-sym      (gensym "val-")
+          err-sym      (gensym "err-")]
+    `(promesa.core/let [~iterable-sym ~iterable
+                        ~iterator-sym (~'js* "~{}[Symbol.asyncIterator]()" ~iterable-sym)]
+       (promesa.core/finally
+         (promesa.core/loop []
+           (promesa.core/let [~result-sym (.next ~iterator-sym)]
+             (if (.-done ~result-sym)
+               nil
+               (promesa.core/let [~binding (.-value ~result-sym)]
+                 ~@body
+                 (promesa.core/recur)))))
+         (fn [~val-sym ~err-sym]
+           (try
+             (when-let [ret# (aget ~iterator-sym "return")]
+               (.call ret# ~iterator-sym))
+             (catch :default _# nil)))))))
+
 (defmacro doseq
   "Simplified version of `doseq` which takes one binding and a seq, and
-  runs over it using `promesa.core/run`"
+  runs over it using `promesa.core/run`. When the collection expression
+  carries `^:async` metadata, it is iterated as a JavaScript async
+  iterable instead (ClojureScript only), like `async-doseq`."
   [[binding xs] & body]
-  `(run (fn [~binding]
-          (promesa.core/do* ~@body))
-     ~xs))
+  (if (:async (meta xs))
+    `(async-doseq [~binding ~xs] ~@body)
+    `(run (fn [~binding]
+            (promesa.core/do* ~@body))
+       ~xs)))
 
 #?(:clj
    (defn join

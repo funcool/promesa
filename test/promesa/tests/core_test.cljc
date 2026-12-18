@@ -528,6 +528,20 @@
                         (done)))))))
 
 
+(t/deftest handle-returning-exception-rejects-with-it
+  ;; https://github.com/funcool/promesa/issues/171: on CLJS, a handle fn
+  ;; returning a Throwable must reject with that exception, not with an
+  ;; internal wrapper promise.
+  (let [p (-> (p/rejected (ex-info "via-handle" {}))
+              (p/handle (fn [result error] (or error result))))]
+    #?(:clj  (let [cause (pu/unwrap-exception (pu/try! @p))]
+               (t/is (= "via-handle" (ex-message cause))))
+       :cljs (t/async done
+               (p/catch p (fn [e]
+                            (t/is (= "via-handle" (ex-message e)))
+                            (t/is (instance? js/Error e))
+                            (done)))))))
+
 (t/deftest chain-with-hmap
   (let [p (->> (p/resolved 5)
                (p/hmap (fn [v _] (inc v)))
@@ -852,6 +866,59 @@
                         (t/is (nil? v))
                         (t/is (= [10 20 30] @s))
                         (done)))))))
+
+#?(:cljs
+   (t/deftest async-doseq-test
+     ;; https://github.com/funcool/promesa/issues/150
+     (let [s        (atom [])
+           events   (atom [])
+           iterable (js* "(async function*(){ yield 1; yield 2; yield 3; })()")
+           p        (p/async-doseq [x iterable]
+                      (swap! events conj [:start x])
+                      (p/let [_ (p/delay (- 30 (* 10 x)))]
+                        (swap! events conj [:end x])
+                        (swap! s conj x)))]
+       (t/async done
+         (p/finally p (fn [v c]
+                        (t/is (nil? c))
+                        (t/is (nil? v))
+                        (t/is (= [1 2 3] @s))
+                        (t/is (= [[:start 1] [:end 1]
+                                  [:start 2] [:end 2]
+                                  [:start 3] [:end 3]] @events))
+                        (done)))))))
+
+#?(:cljs
+   (t/deftest doseq-with-async-metadata-test
+     (let [s        (atom [])
+           iterable (js* "(async function*(){ yield \"a\"; yield \"b\"; })()")
+           p        (p/doseq [x ^:async iterable]
+                      (swap! s conj x))]
+       (t/async done
+         (p/finally p (fn [v c]
+                        (t/is (nil? c))
+                        (t/is (= ["a" "b"] @s))
+                        (done)))))))
+
+#?(:cljs
+   (t/deftest async-doseq-cleans-iterator-on-error
+     (let [cleaned  (atom false)
+           iterator (js-obj
+                     "next" (fn [] (js/Promise.resolve #js {:done false :value 1}))
+                     "return" (fn []
+                                (reset! cleaned true)
+                                (js/Promise.resolve #js {:done true})))
+           iterable (js-obj)
+           _        (aset iterable (.-asyncIterator js/Symbol) (fn [] iterator))
+           p        (p/async-doseq [x iterable]
+                      (throw (ex-info "boom" {})))]
+       (t/async done
+         (p/handle p (fn [_ c]
+                       (t/is (= "boom" (ex-message c)))
+                       (js/setTimeout (fn []
+                                        (t/is (true? @cleaned))
+                                        (done))
+                                      10)))))))
 
 #?(:cljs
    (t/deftest native-promise-coerce

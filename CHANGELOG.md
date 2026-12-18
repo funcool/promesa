@@ -7,6 +7,10 @@
   runs as a `FutureTask`), and also accepts executor keywords such as
   `:vthread` as context
   ([#178](https://github.com/funcool/promesa/issues/178))
+- Add `promesa.core/async-doseq` (and `^:async` metadata support in
+  `doseq`) to sequentially iterate JavaScript async iterables in
+  ClojureScript, with `for await`-style iterator cleanup on errors
+  ([#150](https://github.com/funcool/promesa/issues/150))
 
 
 ## Version 12.0.2
@@ -22,6 +26,9 @@
   synchronously inside it (Promises/A+ 2.2.4), so arbitrarily long `then`
   chains settle without overflowing the stack
   ([#175](https://github.com/funcool/promesa/issues/175))
+- Fix ClojureScript `handle` returning a `Throwable` rejecting with that
+  exception itself instead of an internal wrapper promise
+  ([#171](https://github.com/funcool/promesa/issues/171))
 
 
 ## Version 12.0.1
