@@ -253,3 +253,29 @@
   (t/is (false? (pbh/bulkhead? nil)))
   (t/is (false? (pbh/bulkhead? {})))
   (t/is (false? (pbh/bulkhead? (px/cached-executor)))))
+
+(t/deftest bulkhead-cancelled-queued-submit-does-not-run
+  (let [instance (pbh/create {:permits 1 :queue 10 :type :executor
+                              :executor (px/cached-executor)})
+        started  (java.util.concurrent.CountDownLatch. 1)
+        release  (java.util.concurrent.CountDownLatch. 1)
+        res-a    (px/submit instance (fn []
+                                       (.countDown started)
+                                       (.await release)
+                                       :a))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS))
+      (let [ran   (atom false)
+            res-b (px/submit instance (fn []
+                                        (reset! ran true)
+                                        :b))]
+        (p/cancel! res-b)
+        (t/is (p/cancelled? res-b))
+        (.countDown release)
+        (t/is (= :a (deref res-a 5000 ::timeout)))
+        (px/sleep 300)
+        (t/is (false? @ran))
+        (t/is (= 1 (:permits (pbh/get-stats instance))))
+        (t/is (= 42 (deref (px/submit instance (constantly 42)) 5000 ::timeout))))
+      (finally
+        (.countDown release)))))

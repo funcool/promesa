@@ -99,10 +99,11 @@
     (let [^CompletableFuture result (CompletableFuture.)]
       (enqueue-task this
                     (fn []
-                      (try (f)
-                           (.complete result nil)
-                           (catch Throwable cause
-                             (.completeExceptionally result cause))))
+                      (when-not (.isCancelled result)
+                        (try (f)
+                             (.complete result nil)
+                             (catch Throwable cause
+                               (.completeExceptionally result cause)))))
                     (fn [cause]
                       (.completeExceptionally result cause)))
       result))
@@ -111,9 +112,10 @@
     (let [^CompletableFuture result (CompletableFuture.)]
       (enqueue-task this
                     (fn []
-                      (try (.complete result (f))
-                           (catch Throwable cause
-                             (.completeExceptionally result cause))))
+                      (when-not (.isCancelled result)
+                        (try (.complete result (f))
+                             (catch Throwable cause
+                               (.completeExceptionally result cause)))))
                     (fn [cause]
                       (.completeExceptionally result cause)))
       result))
