@@ -30,6 +30,20 @@
      (get [_] (f))))
 
 #?(:bb
+   (defn ->Callable [f]
+     (reify java.util.concurrent.Callable
+       (call [_] (f))))
+   :clj
+   (do
+     ;; Named CallableFn (not Callable) because the simple name Callable
+     ;; is already imported into every namespace by Clojure itself.
+     (deftype CallableFn [f]
+       java.util.concurrent.Callable
+       (call [_] (f)))
+     (defn ->Callable [f]
+       (CallableFn. f))))
+
+#?(:bb
    (defn ->Function [f]
      (reify java.util.function.Function
        (apply [_ v]

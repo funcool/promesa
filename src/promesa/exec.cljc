@@ -30,6 +30,8 @@
       java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory
       java.util.concurrent.ForkJoinWorkerThread
       java.util.concurrent.Future
+       java.util.concurrent.FutureTask
+       java.util.concurrent.ExecutionException
       java.util.concurrent.ScheduledExecutorService
       java.util.concurrent.ScheduledThreadPoolExecutor
       java.util.concurrent.SynchronousQueue
@@ -417,14 +419,31 @@
        (rejected cause)))))
 
 #?(:clj
+   (defn- resolve-invoke-context
+     [context]
+     (if (or (keyword? context) (delay? context))
+       (resolve-executor context)
+       context)))
+
+#?(:clj
    (defn invoke
-     "Execute a function `f` in a provided context. Optional timeout can be
-  provided. If timeout is reached and the context allows cancellation,
-  the task will be cancelled."
+     "Execute a function `f` in a provided context and wait for its result,
+  optionally with a timeout in milliseconds or as a `java.time.Duration`.
+
+  The context is usually an executor, but executor keywords such as
+  `:vthread` or `:cached` (see `resolve-executor`) are accepted too.
+  Custom contexts satisfying `promesa.protocols/IInvoke` are used as-is.
+
+  On executor contexts the task runs as a `FutureTask`: when the timeout
+  expires, or the waiting thread is interrupted, the running task is
+  cancelled with interruption so blocking operations can abort. A task
+  exception propagates as `java.util.concurrent.ExecutionException`,
+  mirroring `Future.get` semantics. On interruption the current thread's
+  interrupt status is restored before rethrowing."
      ([context f]
-      (pt/-invoke context f))
+      (pt/-invoke (resolve-invoke-context context) f))
      ([context f ms-or-duration]
-      (pt/-invoke context f ms-or-duration))))
+      (pt/-invoke (resolve-invoke-context context) f ms-or-duration))))
 
 ;; --- Pool & Thread Factories
 
@@ -611,6 +630,19 @@
                        (apply forkjoin-executor params)))))
 
 #?(:clj
+   (defn execute-future-task
+     "Submit a `FutureTask` to the executor. Submission failures (for
+  example a shut down executor) are reported as `ExecutionException`,
+  mirroring the previous `CompletableFuture.supplyAsync` based `invoke`
+  behavior."
+     {:no-doc true}
+     [^Executor executor ^FutureTask task]
+     (try
+       (.execute executor task)
+       (catch Throwable cause
+         (throw (ExecutionException. cause))))))
+
+#?(:clj
    (extend-type Executor
      pt/IExecutor
      (-exec! [this f]
@@ -625,9 +657,14 @@
      pt/IInvoke
      (-invoke
        ([this f]
-        (let [f  (-> f wrap-bindings pu/->Supplier)
-              cf (CompletableFuture/supplyAsync ^Supplier f ^Executor this)]
-          (.get ^CompletableFuture cf)))
+        (let [task (FutureTask. ^Callable (pu/->Callable (wrap-bindings f)))]
+          (execute-future-task this task)
+          (try
+            (.get task)
+            (catch InterruptedException cause
+              (.cancel task true)
+              (.interrupt (Thread/currentThread))
+              (throw cause)))))
 
        ([this f ms-or-duration]
         (let [timeout
@@ -635,16 +672,19 @@
                 (.toMillis ^Duration ms-or-duration)
                 (long ms-or-duration))
 
-              supplier
-              (-> f wrap-bindings pu/->Supplier)
+              task
+              (FutureTask. ^Callable (pu/->Callable (wrap-bindings f)))]
 
-              cfuture
-              (CompletableFuture/supplyAsync ^Supplier supplier ^Executor this)]
+          (execute-future-task this task)
 
           (try
-            (.get ^CompletableFuture cfuture ^long timeout TimeUnit/MILLISECONDS)
+            (.get task ^long timeout TimeUnit/MILLISECONDS)
             (catch TimeoutException cause
-              (.cancel ^CompletableFuture cfuture true)
+              (.cancel task true)
+              (throw cause))
+            (catch InterruptedException cause
+              (.cancel task true)
+              (.interrupt (Thread/currentThread))
               (throw cause))))))))
 
 ;; --- Scheduler
@@ -1136,13 +1176,9 @@
      {:deprecated "12.0.0"
       :no-doc true}
      ([f]
-      (->> f
-           (pt/-submit! (resolve-executor *default-executor*))
-            pt/-join))
+      (invoke *default-executor* f))
      ([executor f]
-      (->> f
-           (pt/-submit! executor)
-           (pt/-join)))))
+      (invoke executor f))))
 
 #?(:clj
    (defn configure-default-executor!

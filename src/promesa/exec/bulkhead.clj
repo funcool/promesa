@@ -16,9 +16,12 @@
    [promesa.protocols :as pt]
    [promesa.util :as pu])
   (:import
+   java.time.Duration
    java.util.concurrent.BlockingQueue
+   java.util.concurrent.Callable
    java.util.concurrent.CompletableFuture
    java.util.concurrent.Executor
+   java.util.concurrent.FutureTask
    java.util.concurrent.LinkedBlockingQueue
    java.util.concurrent.Semaphore
    java.util.concurrent.TimeUnit
@@ -86,15 +89,29 @@
 
   pt/IInvoke
   (-invoke [this f]
-    (->> (px/submit this f)
-         (p/join)))
+    (let [task (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))]
+      (px/execute-future-task this task)
+      (try
+        (.get task)
+        (catch InterruptedException cause
+          (.cancel task true)
+          (.interrupt (Thread/currentThread))
+          (throw cause)))))
 
   (-invoke [this f ms-or-duration]
-    (let [result (px/submit this f)]
+    (let [timeout (if (instance? Duration ms-or-duration)
+                    (.toMillis ^Duration ms-or-duration)
+                    (long ms-or-duration))
+          task    (FutureTask. ^Callable (pu/->Callable (px/wrap-bindings f)))]
+      (px/execute-future-task this task)
       (try
-        (p/join result ms-or-duration)
+        (.get task ^long timeout TimeUnit/MILLISECONDS)
         (catch java.util.concurrent.TimeoutException cause
-          (p/cancel result)
+          (.cancel task true)
+          (throw cause))
+        (catch InterruptedException cause
+          (.cancel task true)
+          (.interrupt (Thread/currentThread))
           (throw cause)))))
 
   Executor
@@ -227,6 +244,6 @@
   {:deprecated "12.0.0"
    :no-doc true}
   ([context f]
-   (pt/-invoke context f))
+   (px/invoke context f))
   ([context f ms-or-duration]
-   (pt/-invoke context f ms-or-duration)))
+   (px/invoke context f ms-or-duration)))

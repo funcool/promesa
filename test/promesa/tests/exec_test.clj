@@ -115,3 +115,94 @@
                   (px/invoke context handler))]
 
     (t/is (= result 12))))
+
+(t/deftest invoke-on-shutdown-executor
+  (let [executor (px/cached-executor)]
+    (px/shutdown-now executor)
+    (try
+      (px/invoke executor (constantly 1))
+      (t/is false "invoke should have thrown")
+      (catch java.util.concurrent.ExecutionException e
+        (t/is (instance? java.util.concurrent.RejectedExecutionException (.getCause e)))))))
+
+(t/deftest invoke-bang-still-works
+  (let [executor (px/cached-executor)]
+    (try
+      (t/is (= 10 (px/invoke! executor (constantly 10))))
+      (finally
+        (px/shutdown-now executor)))))
+
+(t/deftest invoke-with-keyword-context
+  (t/is (= 10 (px/invoke :cached (constantly 10)))))
+
+(t/deftest invoke-propagates-task-exception
+  (let [executor (px/cached-executor)]
+    (try
+      (px/invoke executor (fn [] (throw (ex-info "boom" {:code 1}))))
+      (t/is false "invoke should have thrown")
+      (catch java.util.concurrent.ExecutionException e
+        (t/is (= "boom" (ex-message (.getCause e)))))
+      (finally
+        (px/shutdown-now executor)))))
+
+(t/deftest invoke-timeout-interrupts-task
+  (let [executor    (px/cached-executor)
+        started     (java.util.concurrent.CountDownLatch. 1)
+        interrupted (java.util.concurrent.CountDownLatch. 1)
+        release     (java.util.concurrent.CountDownLatch. 1)]
+    (try
+      (try
+        (px/invoke executor
+                   (fn []
+                     (.countDown started)
+                     (try
+                       (.await release)
+                       (catch InterruptedException _
+                         (.countDown interrupted))))
+                   200)
+        (t/is false "invoke should have thrown a timeout")
+        (catch java.util.concurrent.TimeoutException _
+          (t/is (zero? (.getCount started)) "task should have started")
+          (t/is (.await interrupted 2 java.util.concurrent.TimeUnit/SECONDS)
+                "running task should have been interrupted on timeout")))
+      (finally
+        (.countDown release)
+        (px/shutdown-now executor)))))
+
+(t/deftest invoke-waiter-interrupt-interrupts-task
+  (let [executor       (px/cached-executor)
+        started        (java.util.concurrent.CountDownLatch. 1)
+        interrupted    (java.util.concurrent.CountDownLatch. 1)
+        release        (java.util.concurrent.CountDownLatch. 1)
+        waiter-error   (atom nil)
+        waiter-flag    (atom nil)
+        blocking-task  (fn []
+                         (.countDown started)
+                         (try
+                           (.await release)
+                           (catch InterruptedException _
+                             (.countDown interrupted))))
+        waiter         (px/fn->thread
+                        (fn []
+                          (try
+                            (px/invoke executor blocking-task)
+                            (catch InterruptedException e
+                              (reset! waiter-flag (.isInterrupted (Thread/currentThread)))
+                              (reset! waiter-error e)))))]
+    (try
+      (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS)
+            "task should have started")
+      (.interrupt ^Thread waiter)
+      (.join ^Thread waiter 2000)
+      (t/is (not (.isAlive ^Thread waiter)) "waiter thread should have finished")
+      (t/is (instance? InterruptedException @waiter-error)
+            "waiter should have received InterruptedException")
+      (t/is (true? @waiter-flag)
+            "interrupt status should be restored on the waiter thread")
+      (t/is (.await interrupted 2 java.util.concurrent.TimeUnit/SECONDS)
+            "running task should have been interrupted when the waiter was interrupted")
+      (finally
+        (.countDown release)
+        (px/shutdown-now executor)
+        ;; Clear any interrupt status leaked into this thread, if any.
+        (Thread/interrupted)))))

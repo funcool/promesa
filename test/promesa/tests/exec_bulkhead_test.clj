@@ -103,6 +103,32 @@
     (t/is (= 2 result1))
     (t/is (= 12 result2))))
 
+(t/deftest bulkhead-invoke-timeout-interrupts-task
+  (let [instance    (pbh/create {:permits 1 :queue 2 :type :executor
+                                 :executor (px/cached-executor)})
+        started     (java.util.concurrent.CountDownLatch. 1)
+        interrupted (java.util.concurrent.CountDownLatch. 1)
+        release     (java.util.concurrent.CountDownLatch. 1)]
+    (try
+      (try
+        (px/invoke instance
+                   (fn []
+                     (.countDown started)
+                     (try
+                       (.await release)
+                       (catch InterruptedException _
+                         (.countDown interrupted))))
+                   200)
+        (t/is false "invoke should have thrown a timeout")
+        (catch java.util.concurrent.TimeoutException _
+          (t/is (zero? (.getCount started)) "task should have started")
+          (t/is (.await interrupted 2 java.util.concurrent.TimeUnit/SECONDS)
+                "running task should have been interrupted on timeout")))
+      ;; The permit must have been released by the interrupted task.
+      (t/is (= 42 (px/invoke instance (constantly 42) 2000)))
+      (finally
+        (.countDown release)))))
+
 (t/deftest bulkhead-with-invoke-2
   (let [executor (px/single-executor)
         instance (pbh/create {:permits 1 :queue 1 :type :executor :executor executor})

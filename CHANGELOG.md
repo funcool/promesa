@@ -1,5 +1,24 @@
 # Changelog #
 
+## Version 12.1.0
+
+- `promesa.exec/invoke` on executor contexts now interrupts the running task
+  when the timeout expires or the waiting thread is interrupted (the task
+  runs as a `FutureTask`), and also accepts executor keywords such as
+  `:vthread` as context
+  ([#178](https://github.com/funcool/promesa/issues/178))
+
+
+## Version 12.0.2
+
+- Fix ClojureScript promise task draining: a throwing callback no longer
+  corrupts sibling callbacks queued on the same promise, and plain-value
+  recovery in `catch` over rejected promises now resolves downstream
+  instead of rejecting with the recovered value
+  ([#172](https://github.com/funcool/promesa/issues/172),
+  [#176](https://github.com/funcool/promesa/issues/176))
+
+
 ## Version 12.0.1
 
 - Fix deprecation warnings
