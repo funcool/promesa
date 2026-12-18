@@ -434,6 +434,21 @@
                         (t/is (= r :fail))))
               (p/fnly done))))))
 
+(t/deftest all-with-error-element
+  (let [p1 (p/all [(p/resolved 1) (ex-info "x" {})])]
+    #?(:clj
+       (let [v1 (p/await p1)]
+         (t/is (p/rejected? p1))
+         (t/is (pu/execution-exception? v1))
+         (t/is (= "x" (ex-message (ex-cause v1)))))
+       :cljs
+       (t/async done
+         (p/finally p1 (fn [_ c]
+                         (t/is (p/rejected? p1))
+                         (t/is (= "x" (ex-message c)))
+                         (done)))
+         nil))))
+
 (t/deftest compose-with-any
   (let [p1 (p/any [(promise-ko 100 :fail1)
                    (promise-ko 200 :fail2)
@@ -1163,6 +1178,31 @@
                         (t/is (= "src" (ex-message (p/extract kept))))
                         (t/is (p/rejected? superseded))
                         (t/is (= "cb-supersedes" (ex-message (p/extract superseded))))
+                        (done))))
+         nil))))
+
+#?(:cljs
+   (t/deftest cljs-executor-errors-reject
+     (t/async done
+       (let [side (atom false)
+             p1   (px/run :current-thread (fn [] (reset! side true)))
+             p2   (px/run :current-thread (fn [] (throw (js/Error. "run-ct"))))
+             p3   (px/run (fn [] (throw "run-microtask")))
+             p4   (px/submit :same-thread (fn [] (throw "submit-same-thread")))
+             p5   (px/exec :current-thread (fn [] (throw (js/Error. "exec-ct"))))]
+         (->> (p/wait-all p1 p2 p3 p4 p5)
+              (p/fnly (fn [_ _]
+                        (t/is (true? @side))
+                        (t/is (p/resolved? p1))
+                        (t/is (nil? (p/extract p1)))
+                        (t/is (p/rejected? p2))
+                        (t/is (= "run-ct" (ex-message (p/extract p2))))
+                        (t/is (p/rejected? p3))
+                        (t/is (= "run-microtask" (p/extract p3)))
+                        (t/is (p/rejected? p4))
+                        (t/is (= "submit-same-thread" (p/extract p4)))
+                        (t/is (p/rejected? p5))
+                        (t/is (= "exec-ct" (ex-message (p/extract p5))))
                         (done))))
          nil))))
 

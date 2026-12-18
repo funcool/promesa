@@ -72,7 +72,7 @@
 
 (defn all
   [promises]
-  #?(:cljs (-> (impl/all (into-array promises))
+  #?(:cljs (-> (impl/all (into-array (map pt/-promise promises)))
                (pt/-fmap vec))
      :clj (let [promises (map pt/-promise promises)]
             (-> (CompletableFuture/allOf (into-array CompletableFuture promises))

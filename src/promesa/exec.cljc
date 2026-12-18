@@ -540,23 +540,21 @@
      (reify
        pt/IExecutor
        (-exec! [this f]
-         (try
-           (f)
-           nil
-           (catch :default _
-             nil)))
+         (f)
+         nil)
 
        (-run! [this f]
          (try
-           (pt/-promise (comp noop f))
+           (f)
+           (pt/-promise nil)
            (catch :default cause
-             (pt/-promise cause))))
+             (rejected cause))))
 
        (-submit! [this f]
          (try
            (pt/-promise (f))
            (catch :default cause
-             (pt/-promise cause)))))))
+             (rejected cause)))))))
 
 #?(:cljs
    (defn microtask-executor
@@ -569,8 +567,7 @@
 
        (-run! [this f]
          (-> (pt/-promise nil)
-             (pt/-fmap (fn [_]
-                         (try (f) (catch :default _ nil))))
+             (pt/-fmap (fn [_] (f)))
              (pt/-fmap noop)))
 
        (-submit! [this f]
