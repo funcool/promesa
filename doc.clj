@@ -12,5 +12,6 @@
    "doc/executors.md"
    "doc/channels.md"
    "doc/bulkhead.md"
+   "doc/bulkhead-v2.md"
    "doc/contributing.md"]
   :source-uri "https://github.com/funcool/promesa/blob/master/{filepath}#L{line}"})

@@ -12,6 +12,7 @@ external dependencies.
 
 Here you can look a detailed [documentation][1].
 
+For the JVM bulkhead APIs in this source tree, see [Bulkhead (soft-deprecated)](doc/bulkhead.md) and [Bulkhead v2 (experimental)](doc/bulkhead-v2.md).
 
 ## Getting Started
 

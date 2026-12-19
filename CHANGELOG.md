@@ -2,6 +2,8 @@
 
 ## Version 12.2.0
 
+- Add [`promesa.exec.bulkhead-v2`](doc/bulkhead-v2.md), an experimental JVM dispatcher with bounded admission and concurrency independent of its destination executor. `px/submit`, `px/run`, and `px/invoke` report dispatch rejections even after admission, and closing the dispatcher does not shut down a shared executor.
+- Soft-deprecate both types of [`promesa.exec.bulkhead`](doc/bulkhead.md) in the documentation and describe their limitations. This status does not change either type's behavior or Java `Executor` compatibility.
 - Add `promesa.util/set-unhandled-rejection-handler!` to observe promise
   rejections that never get a rejection handler attached (ClojureScript
   only; on the JVM the handler is stored but not invoked)
@@ -13,15 +15,6 @@
   matching JVM `whenComplete` semantics; the JS `.finally` method also
   returns a derived promise following standard semantics instead of
   returning the original promise and swallowing callback throws
-- The synchronous (`:sync`/`:semaphore`) bulkhead type is
-  soft-deprecated: it remains available with its historical
-  caller-thread semantics for all entry points (`submit`, `execute`,
-  and `invoke`; the invoke duration bounds semaphore acquisition,
-  not execution), but it is no longer presented as a recommended
-  implementation. New code should use the `:async` bulkhead for
-  queued pooled execution, or the `promesa.exec.semaphore`
-  primitives for caller-thread gates
-
 - **Breaking change (ClojureScript):** `promesa.core/all` now rejects
   when an element is a bare `Error`/`ex-info` value, matching JVM `all`
   and `race`, instead of resolving it as a plain value

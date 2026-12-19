@@ -5,7 +5,7 @@
 ;; Copyright (c) Andrey Antukh <niwi@niwi.nz>
 
 (ns promesa.exec.bulkhead
-  "Bulkhead pattern: limiter of concurrent executions."
+  "Legacy JVM concurrency limiter. Soft-deprecated; the existing API remains available."
   (:refer-clojure :exclude [run!])
   (:require
    [clojure.core.protocols :as cp]
@@ -346,14 +346,13 @@
 ;; --- PUBLIC API
 
 (defn create
-  "Create a bulkhead. The :async/:executor type runs tasks on the
+  "Create a legacy bulkhead (soft-deprecated). The :async/:executor type runs tasks on the
   resolved :executor (or the default executor) behind the permit
   semaphore and its internal queue. The :sync/:semaphore type is
-  soft-deprecated: it remains available with its historical
-  caller-thread semantics for submit, execute, and invoke (the invoke
-  duration bounds semaphore acquisition, not execution), but new code
-  should use the :async type, or the promesa.exec.semaphore primitives
-  for caller-thread gates."
+  unchanged: it runs tasks on the caller's thread, and the invoke
+  duration bounds semaphore acquisition, not execution. For new code,
+  consider the experimental promesa.exec.bulkhead-v2 dispatcher or the
+  promesa.exec.semaphore primitives for caller-thread gates."
   [& {:keys [type permits queue timeout] :as params}]
   (case type
     (:async :executor)

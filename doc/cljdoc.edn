@@ -1,9 +1,7 @@
-{:cljdoc.doc/tree [["Promises"
-                    {:file "doc/promises.md"}]
-                   ["Scheduling & Executors"
-                    {:file "doc/executors.md"}]
-                   ["Channels (CSP pattern)"
-                    {:file "doc/channels.md"}]
-                   ["Bulkhead (concurrency limiter)"
-                    {:file "doc/bulkhead.md"}]
-                   ["Changelog" {:file "CHANGELOG.md"}]]}
+{:cljdoc.doc/tree
+ [["Promises" {:file "doc/promises.md"}]
+  ["Scheduling & Executors" {:file "doc/executors.md"}]
+  ["Channels (CSP pattern)" {:file "doc/channels.md"}]
+  ["Bulkhead (soft-deprecated)" {:file "doc/bulkhead.md"}]
+  ["Bulkhead v2 (experimental)" {:file "doc/bulkhead-v2.md"}]
+  ["Changelog" {:file "CHANGELOG.md"}]]}
