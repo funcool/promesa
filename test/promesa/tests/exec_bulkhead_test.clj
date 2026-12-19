@@ -307,6 +307,102 @@
     (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
     (t/is (= 1 (:permits (pbh/get-stats instance))))))
 
+(t/deftest bulkhead-exec-inline-body-failure-is-rejected
+  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor
+                              :executor (px/current-thread-executor)})
+        cause    (ex-info "inline exec failure" {})
+        result   (px/exec instance #(throw cause))]
+    (t/is (p/rejected? result))
+    (t/is (identical? cause (pu/unwrap-exception (pu/try! @result))))
+    (t/is (= {:permits 1 :queue 0} (select-keys (pbh/get-stats instance) [:permits :queue])))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))))
+
+(t/deftest bulkhead-inline-task-dispatch-rejection-reaches-original-caller
+  (let [cause    (java.util.concurrent.RejectedExecutionException. "task rejected")
+        reject?  (atom true)
+        executor (reify java.util.concurrent.Executor
+                   (execute [_ runnable]
+                     (if (and (= "promesa.exec.bulkhead.Task" (.getName (class runnable)))
+                              (compare-and-set! reject? true false))
+                       (throw cause)
+                       (.run ^Runnable runnable))))
+        instance (pbh/create {:permits 1 :queue 2 :type :executor :executor executor})
+        ran      (atom false)
+        caught   (try
+                   (.execute ^java.util.concurrent.Executor instance
+                             ^Runnable (reify Runnable (run [_] (reset! ran true))))
+                   (catch Throwable e e))]
+    (t/is (identical? cause caught))
+    (t/is (false? @ran))
+    (t/is (= {:permits 1 :queue 0} (select-keys (pbh/get-stats instance) [:permits :queue])))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))
+    (t/is (= 1 (:permits (pbh/get-stats instance))))))
+
+(t/deftest bulkhead-exec-inline-task-dispatch-rejection-is-rejected
+  (let [cause    (java.util.concurrent.RejectedExecutionException. "task rejected")
+        reject?  (atom true)
+        executor (reify java.util.concurrent.Executor
+                   (execute [_ runnable]
+                     (if (and (= "promesa.exec.bulkhead.Task" (.getName (class runnable)))
+                              (compare-and-set! reject? true false))
+                       (throw cause)
+                       (.run ^Runnable runnable))))
+        instance (pbh/create {:permits 1 :queue 2 :type :executor :executor executor})
+        ran      (atom false)
+        result   (px/exec instance #(reset! ran true))]
+    (t/is (p/rejected? result))
+    (t/is (identical? cause (pu/unwrap-exception (pu/try! @result))))
+    (t/is (false? @ran))
+    (t/is (= {:permits 1 :queue 0} (select-keys (pbh/get-stats instance) [:permits :queue])))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))))
+
+(t/deftest bulkhead-inline-dispatch-rejection-reaches-java-future-caller
+  (let [cause    (java.util.concurrent.RejectedExecutionException. "task rejected")
+        reject?  (atom true)
+        executor (reify java.util.concurrent.Executor
+                   (execute [_ runnable]
+                     (if (and (= "promesa.exec.bulkhead.Task" (.getName (class runnable)))
+                              (compare-and-set! reject? true false))
+                       (throw cause)
+                       (.run ^Runnable runnable))))
+        instance (pbh/create {:permits 1 :queue 2 :type :executor :executor executor})
+        ran      (atom false)
+        caught   (try
+                   (java.util.concurrent.CompletableFuture/supplyAsync
+                    ^java.util.function.Supplier (reify java.util.function.Supplier
+                                                   (get [_] (reset! ran true)))
+                    ^java.util.concurrent.Executor instance)
+                   (catch Throwable e e))]
+    (t/is (identical? cause caught))
+    (t/is (false? @ran))
+    (t/is (= {:permits 1 :queue 0} (select-keys (pbh/get-stats instance) [:permits :queue])))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))))
+
+(t/deftest bulkhead-late-same-thread-task-rejection-does-not-escape
+  (let [cause    (java.util.concurrent.RejectedExecutionException. "late rejection")
+        reject?  (atom false)
+        executor (reify java.util.concurrent.Executor
+                   (execute [_ runnable]
+                     (if (and (= "promesa.exec.bulkhead.Task" (.getName (class runnable)))
+                              (compare-and-set! reject? true false))
+                       (throw cause)
+                       (.run ^Runnable runnable))))
+        instance (pbh/create {:permits 1 :queue 3 :type :executor :executor executor})
+        events   (atom [])]
+    (.execute ^java.util.concurrent.Executor instance
+              ^Runnable
+              (reify Runnable
+                (run [_]
+                  (.execute ^java.util.concurrent.Executor instance
+                            ^Runnable (reify Runnable (run [_] (swap! events conj :rejected))))
+                  (.execute ^java.util.concurrent.Executor instance
+                            ^Runnable (reify Runnable (run [_] (swap! events conj :later))))
+                  (reset! reject? true)
+                  (swap! events conj :outer))))
+    (t/is (= [:outer :later] @events))
+    (t/is (= {:permits 1 :queue 0} (select-keys (pbh/get-stats instance) [:permits :queue])))
+    (t/is (= 42 (deref (px/submit instance (constantly 42)) 2000 ::timeout)))))
+
 (t/deftest bulkhead-remains-compatible-with-executors-and-combinators
   (let [instance (pbh/create {:permits 1 :queue 3 :type :executor
                               :executor (px/current-thread-executor)})

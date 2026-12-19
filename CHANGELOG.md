@@ -101,6 +101,7 @@
   it now recognises both bulkhead types created by
   `promesa.exec.bulkhead/create`
 - Restore propagation of inline task exceptions to the caller of the async bulkhead's Java `Executor.execute`, without returning a permit twice.
+- Fix the async bulkhead's `px/exec` reporting of inline task failures and propagate a task dispatch rejection to the original `Executor.execute` caller when it occurs synchronously on the caller thread.
 - Fix ClojureScript thenable assimilation hanging or throwing
   synchronously when the `then` getter or call throws, a throwing
   completion aborting sibling callbacks queued on the same promise,

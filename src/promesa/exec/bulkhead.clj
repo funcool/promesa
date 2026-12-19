@@ -95,7 +95,7 @@
   pt/IExecutor
 
   (-exec! [this f]
-    (enqueue-task this f nil)
+    (.execute ^Executor this ^Runnable f)
     nil)
 
   (-run! [this f]
@@ -210,9 +210,11 @@
             (inline-error cause))
           (do
             (psm/release semaphore :permits 1)
-            (when-let [settler (.-settler task)]
+            (if-let [settler (.-settler task)]
               (try (settler cause)
-                   (catch Throwable _ignored)))))))))
+                   (catch Throwable _ignored))
+              (when-let [inline-error (.-inline-error task)]
+                (inline-error cause)))))))))
 
 (defn- drain-loop
   [bulkhead]

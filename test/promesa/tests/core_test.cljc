@@ -6,7 +6,8 @@
    [promesa.protocols :as pt]
    [promesa.impl :as impl]
    [promesa.util :as pu]
-   [promesa.exec :as px])
+   [promesa.exec :as px]
+   #?(:cljs [promesa.tests.exec-error-fixture :as exec-error-fixture]))
   #?(:cljs
      (:import goog.Promise)))
 
@@ -1683,22 +1684,7 @@
    (t/deftest cljs-exec-async-error-isolated
      (if (aget (.-env js/process) "PROMESA_EXEC_ERROR_CHILD")
        (t/async done
-         (let [cause (js/Error. "async exec")
-               called (atom false)
-               timeout (js/setTimeout
-                        (fn []
-                          (t/is false "No unhandled rejection observed")
-                          (done))
-                        2000)
-               handler (fn [error _]
-                         (js/clearTimeout timeout)
-                         (t/is @called)
-                         (t/is (identical? cause error))
-                         (done))]
-           (.once js/process "unhandledRejection" handler)
-           (t/is (nil? (px/exec #(reset! called true))))
-           (t/is (nil? (px/exec #(throw cause))))
-           nil))
+         (exec-error-fixture/check-rejection done))
        (let [child-process (js/require "child_process")
              env (js/Object.assign #js {} (.-env js/process)
                                    #js {:PROMESA_EXEC_ERROR_CHILD "1"})
@@ -1708,7 +1694,9 @@
                                     "--test=promesa.tests.core-test/cljs-exec-async-error-isolated"]
                                #js {:env env :encoding "utf8" :timeout 10000})]
          (t/is (= 0 (.-status child))
-               (str "isolated exec test failed: " (.-stdout child) (.-stderr child)))))))
+               (str "isolated exec test failed: " (.-stdout child) (.-stderr child)))
+         (t/is (.includes (.-stdout child) "PROMESA_EXEC_ERROR_OBSERVED")
+               "child did not confirm the native rejection")))))
 
 #?(:cljs
    (t/deftest cljs-executor-errors-reject
