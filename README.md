@@ -19,15 +19,15 @@ For the JVM bulkhead APIs in this source tree, see [Bulkhead (soft-deprecated)](
 deps.edn:
 
 ```clojure
-funcool/promesa {:mvn/version "12.1.0-809"}
+funcool/promesa {:mvn/version "12.2.0-848"}
 ```
 
 You also can get it via git:
 
 ```clojure
 funcool/promesa
-{:git/sha "1dc769b"
- :git/tag "12.1.0"
+{:git/sha "5cadb1a"
+ :git/tag "12.2.0"
  :git/url "https://github.com/funcool/promesa"}
 ```
 
