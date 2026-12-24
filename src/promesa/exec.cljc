@@ -897,11 +897,16 @@
 #?(:clj
    (defn sleep
      "Turn the current thread to sleep accept a number of milliseconds or
-  Duration instance."
+  Duration instance. Negative values are rejected."
      [ms]
-     (if (instance? Duration ms)
-       (Thread/sleep (int (.toMillis ^Duration ms)))
-       (Thread/sleep (int ms)))))
+     (let [ms (if (instance? Duration ms)
+                (if (.isNegative ^Duration ms)
+                  (throw (IllegalArgumentException. "sleep duration must not be negative"))
+                  (.toMillis ^Duration ms))
+                ms)]
+       (if (neg? ms)
+         (throw (IllegalArgumentException. "sleep duration must not be negative"))
+         (Thread/sleep (long ms))))))
 
 #?(:clj
    (defn throw-uncaught

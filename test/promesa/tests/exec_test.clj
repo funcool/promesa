@@ -350,3 +350,37 @@
         (px/shutdown-now executor)
         ;; Clear any interrupt status leaked into this thread, if any.
         (Thread/interrupted)))))
+
+(t/deftest sleep-supports-values-beyond-int-range
+  (doseq [value [(inc (long Integer/MAX_VALUE))
+                 (java.time.Duration/ofDays 30)]]
+    (let [started  (java.util.concurrent.CountDownLatch. 1)
+          finished (java.util.concurrent.CountDownLatch. 1)
+          failure  (atom nil)
+          thread   (Thread. (fn []
+                              (.countDown started)
+                              (try
+                                (px/sleep value)
+                                (catch InterruptedException _)
+                                (catch Throwable e
+                                  (reset! failure e)))
+                              (.countDown finished)))]
+      (.start thread)
+      (try
+        (t/is (.await started 2 java.util.concurrent.TimeUnit/SECONDS)
+              (str "sleep thread should start for " (pr-str value)))
+        (.interrupt thread)
+        (t/is (.await finished 2 java.util.concurrent.TimeUnit/SECONDS)
+              (str "sleep should finish when interrupted for " (pr-str value)))
+        (t/is (nil? @failure)
+              (str "sleep should not fail for " (pr-str value)
+                   ": " (some-> @failure str)))
+        (finally
+          (.join thread 2000))))))
+
+(t/deftest sleep-rejects-negative-values
+  (doseq [value [-1 -0.5
+                 (java.time.Duration/ofMillis -1)
+                 (java.time.Duration/ofNanos -1)]]
+    (t/is (thrown? IllegalArgumentException (px/sleep value))
+          (str "sleep should reject " (pr-str value)))))

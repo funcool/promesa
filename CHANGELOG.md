@@ -104,6 +104,10 @@
   of throwing synchronously
 - Tooling: `promesa.tests.main` now runs every test namespace for the
   platform and exits non-zero on errors as well as failures
+- Fix `promesa.exec/sleep` narrowing numbers and `Duration` values to
+  32-bit integers, so values beyond `Integer/MAX_VALUE` milliseconds
+  (about 24.85 days) no longer throw `integer overflow`, and explicitly
+  reject negative numbers and durations with `IllegalArgumentException`
 
 
 ## Version 12.1.0
