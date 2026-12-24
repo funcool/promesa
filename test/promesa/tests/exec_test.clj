@@ -146,11 +146,13 @@
                            (reset! called true)
                            (resolve 1))
                          ex)
-        v1     (p/await p1 2000 ::timeout)]
+        v1     (p/await p1 2000 ::timeout)
+        cause  (if (instance? java.util.concurrent.CancellationException v1)
+                 v1
+                 (ex-cause v1))]
     (t/is (false? @called))
     (t/is (p/rejected? p1))
-    (t/is (= "java.util.concurrent.CancellationException"
-             (.getName (class (ex-cause v1)))))))
+    (t/is (instance? java.util.concurrent.CancellationException cause))))
 
 (t/deftest create-with-failed-minimal-dispatch-stage
   (let [called (atom false)

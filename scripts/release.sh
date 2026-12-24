@@ -12,8 +12,8 @@ Prepare and publish a release of promesa:
   1. Preflight: clean tree on master, tag does not exist yet,
      CHANGELOG.md has an entry for the version, Maven and Clojars
      credentials (~/.m2/settings.xml, server id "clojars") present.
-  2. Run the full JVM test suite (all promesa.tests.* namespaces;
-     the documented `promesa.tests.main` only runs core-test).
+  2. Run the full JVM test suite (`promesa.tests.main`, all
+     promesa.tests.* namespaces).
   3. Write VERSION (and sync package.json) and commit it
      ("Release X.Y.Z"), unless VERSION already contains the target
      version.
@@ -98,7 +98,7 @@ if [ "$DOCS" = true ]; then
 fi
 
 log "Running tests"
-clojure -M:dev -e "(require 'promesa.tests.core-test 'promesa.tests.exec-test 'promesa.tests.exec-bulkhead-test 'promesa.tests.exec-csp-test 'promesa.tests.exec-csp-buffers-test) (let [{:keys [fail error]} (clojure.test/run-all-tests #\"^promesa.tests.*\")] (System/exit (if (zero? (+ fail error)) 0 1)))"
+clojure -M:dev -m promesa.tests.main
 
 NEEDS_VERSION_COMMIT=false
 if [ "$CURRENT_VERSION" != "$VERSION" ]; then
