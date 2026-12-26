@@ -22,7 +22,9 @@
       java.util.concurrent.Callable
       java.util.concurrent.CancellationException
       java.util.concurrent.CompletableFuture
+      java.util.concurrent.CompletionException
       java.util.concurrent.CountDownLatch
+      java.util.concurrent.ExecutionException
       java.util.concurrent.Executor
       java.util.concurrent.ExecutorService
       java.util.concurrent.Executors
@@ -30,8 +32,7 @@
       java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory
       java.util.concurrent.ForkJoinWorkerThread
       java.util.concurrent.Future
-       java.util.concurrent.FutureTask
-       java.util.concurrent.ExecutionException
+      java.util.concurrent.FutureTask
       java.util.concurrent.ScheduledExecutorService
       java.util.concurrent.ScheduledThreadPoolExecutor
       java.util.concurrent.SynchronousQueue
@@ -405,7 +406,12 @@
        (rejected cause)))))
 
 (defn submit
-  "Exception safe version of `submit!`. It always returns an promise instance."
+  "Submit `f` to an executor and return a promise of its value. A synchronous
+  submission failure rejects the promise.
+
+  On Clojure/JVM with a Java Executor (not Babashka), cancelling the original
+  promise with `promesa.core/cancel` requests interruption of a running task.
+  Cancellation does not wait for the task to exit."
   ([f]
    (try
      (let [f (wrap-bindings f)]
@@ -656,6 +662,36 @@
        (catch Throwable cause
          (throw (ExecutionException. cause))))))
 
+#?(:bb nil
+   :clj
+   (do
+     (defn- task-promise
+       [task]
+       (proxy [CompletableFuture] []
+         (cancel [interrupt?]
+           (when-not (.isDone ^CompletableFuture this)
+             (try
+               (.cancel ^FutureTask task interrupt?)
+               (finally
+                 ;; The task remains cancelled even if interrupt throws.
+                 (when (.isCancelled ^FutureTask task)
+                   (.completeExceptionally ^CompletableFuture this (CancellationException.))))))
+           (.isCancelled ^CompletableFuture this))))
+
+     (defn- publish-task-result
+       [task result]
+       (try
+         (.complete ^CompletableFuture result (.get ^FutureTask task))
+         (catch CancellationException _
+           ;; The caller publishes cancellation, not the worker.
+           nil)
+         (catch ExecutionException wrapped
+           (let [cause (.getCause wrapped)
+                 error (if (instance? CompletionException cause)
+                         cause
+                         (CompletionException. ^Throwable cause))]
+             (.completeExceptionally ^CompletableFuture result error)))))))
+
 #?(:clj
    (extend-type Executor
      pt/IExecutor
@@ -666,7 +702,21 @@
        (CompletableFuture/runAsync ^Runnable f ^Executor this))
 
      (-submit! [this f]
-       (CompletableFuture/supplyAsync ^Supplier (pu/->Supplier f) ^Executor this))
+       #?(:bb (CompletableFuture/supplyAsync ^Supplier (pu/->Supplier f) ^Executor this)
+          :clj
+          (let [task   (FutureTask. ^Callable (pu/->Callable f))
+                result (task-promise task)]
+            ;; Like supplyAsync, runAsync applies the JDK's executor selection.
+            (CompletableFuture/runAsync
+             ^Runnable
+             (fn []
+               (if (.isDone ^CompletableFuture result)
+                 (.cancel task false)
+                 (do
+                   (.run task)
+                   (publish-task-result task result))))
+             ^Executor this)
+            result)))
 
      pt/IInvoke
      (-invoke

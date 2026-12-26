@@ -48,10 +48,36 @@ used (bound on the `promesa.exec/*default-executor*` dynamic var).
 
 `promesa.exec/exec` dispatches a task without a completion promise. If submission or an inline task throws synchronously, `exec` returns a rejected promise. Otherwise its return value depends on the executor; the built-in JVM executors return `nil`, while the ClojureScript microtask executor may return `undefined`. A later task failure follows the executor and runtime's error handling, such as an uncaught exception or an unhandled native promise rejection, and is not reported through the return value. Use `run` when completion or task failure must be observed.
 
-Also, in both cases, the returned promise is cancellable, so if for
-some reason the function is still not executed, the cancellation will
-prevent the execution. You can cancel a cancellable promise with
-`p/cancel` function.
+### Cancelling a submitted task
+
+On Clojure/JVM with a Java `Executor`, `p/cancel` on the original `px/submit` promise prevents the function from running if cancellation wins before it starts. If the function is already running, cancellation requests an interruption. This also applies to `promesa.core/thread-call` when it uses a Java executor.
+
+```clojure
+(require '[promesa.core :as p]
+         '[promesa.exec :as px])
+
+(let [executor    (px/single-executor)
+      started     (promise)
+      interrupted (promise)]
+  (try
+    (let [result (px/submit executor
+                            (fn []
+                              (deliver started true)
+                              (try
+                                (Thread/sleep 10000)
+                                (catch InterruptedException _
+                                  (deliver interrupted true)))))]
+      (deref started 2000 false)
+      (p/cancel result)
+      [(p/cancelled? result) (deref interrupted 2000 false)])
+    (finally
+      (px/shutdown-now executor))))
+;; => [true true]
+```
+
+Cancellation does not wait for the function to exit or undo its effects. If Java throws when requesting interruption, `p/cancel` propagates that exception; the promise can already be cancelled. Cancelling a promise derived from the submission does not request interruption of the original task.
+
+On a Java executor, cancelling a `px/run` promise can still skip work that has not started, but does not interrupt a running function. The change to `px/submit` does not apply to ClojureScript or Babashka. An executor with its own `IExecutor` implementation defines its own cancellation behavior.
 
 
 ## Delayed Tasks
