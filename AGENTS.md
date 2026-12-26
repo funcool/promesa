@@ -7,7 +7,7 @@
 - JVM tests (documented; runs all suites): `clojure -M:dev -m promesa.tests.main`
 - Single JVM test (no alias exists): `clojure -M:dev -e "(require 'promesa.tests.core-test) (clojure.test/test-vars [(resolve 'promesa.tests.core-test/predicates)])"` — replace namespace/var with the target `deftest`.
 - ClojureScript tests: `corepack enable && corepack install && yarn install && yarn test` (= shadow-cljs compile `:test` build to `target/tests.js`, then `node target/tests.js`); pieces are `yarn run test:build`, `yarn run test:run`, and `yarn run test:watch`.
-- Babashka tests: `bb test:bb` (only `core-test` + `exec-csp-test`, see `.bb/test_runner.clj`).
+- Babashka tests: `bb test:bb` runs `core-test`, `exec-csp-test`, `exec-csp-buffers-test`, and `babashka-exec-test` (see `.bb/test_runner.clj`).
 - REPL: `./scripts/repl` (sets `JAVA_OPTS` incl. `--enable-preview` for virtual threads, then `clojure -M:dev:repl`).
 - Jar build: `clojure -T:build jar` (tools.build via the `:build` alias → `build.clj`; Maven version is `<VERSION>-<git rev count>`; `clojure -T:build clojars` publishes to Clojars via `mvn` — do not run casually, it needs Maven plus Clojars credentials).
 - Release (tests + Clojars publish + git tag + README refresh in one go): `./scripts/release.sh [--dry-run] [--push] [--docs] [VERSION]` — same flow as `../datoteka/scripts/release.sh`; `VERSION` is the canonical version file, it requires a clean tree on `master`, a `## Version X.Y.Z` entry in `CHANGELOG.md`, Maven, and `~/.m2/settings.xml` (server id `clojars`); nothing is pushed unless `--push` is given, and `--docs` additionally publishes the codox docs to `gh-pages` (needs `ghp-import`); its JVM test gate occasionally flakes on the bulkhead timing test under load — rerun rather than debug.
@@ -23,7 +23,7 @@
 - `src/promesa/exec/bulkhead_v2.clj` is a separate experimental JVM dispatcher: control threads manage admission and permits, a borrowed Java `:executor` runs the function, and `px/run`/`px/submit`/`px/invoke` own the result. The dispatcher neither implements Java `Executor` nor closes the executor it uses; see `doc/bulkhead-v2.md` for its contracts.
 - `src/promesa/exec/csp.cljc` (plus `exec/csp/{channel,buffers,mutable_list}.cljc`) implements CSP channels; its `go`/`go-loop` macros run on virtual threads and throw at macroexpansion time on CLJS.
 - Most sources are `.cljc` with `#?(:clj … :cljs …)` reader conditionals, so a shared change usually needs both branches checked; macros live in the same `.cljc` files and CLJS self-requires them (`#?(:cljs (:require-macros [promesa.core]))`, tests use `:include-macros true`).
-- Tests mirror sources: `core_test.cljc`, `exec_csp_test.cljc`, and `exec_csp_buffers_test.cljc` are cross-platform; `exec_test.clj` and `exec_bulkhead_test.clj` are JVM-only.
+- Tests mirror sources: `core_test.cljc`, `exec_csp_test.cljc`, and `exec_csp_buffers_test.cljc` are cross-platform; `exec_test.clj` and `exec_bulkhead_test.clj` are JVM-only. Babashka-specific executor behavior is tested in `.bb/promesa/tests/babashka_exec_test.clj` without loading the JVM bulkheads.
 
 ## Gotchas (verified locally, 2026-12-18)
 
