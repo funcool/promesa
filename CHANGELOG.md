@@ -1,9 +1,16 @@
 # Changelog #
 
-## Unreleased
+## Version 12.3.0
 
-- **Breaking change (JVM):** `promesa.core/cancel` no longer requests interruption of a running task. Previous versions passed `true` to `Future.cancel` by mistake, including when cancelling a scheduled callback. Use `promesa.core/abort` to cancel and request interruption on supported resources: Java futures that accept interruption, original promises from the Java `Executor` adapter for `px/submit` (including `promesa.core/thread-call`), and `promesa.exec.bulkhead-v2` task promises. Neither operation waits for the task to exit.
+- `promesa.core/cancel` now cancels without requesting interruption. Plain `CompletableFuture` promises already behaved this way because Java ignores the interrupt flag. Cancelling a `px/schedule` promise no longer interrupts a callback that has started running.
+- Use `promesa.core/abort` to cancel and request interruption. It supports:
+  - Java `Future` instances that accept interruption.
+  - The promise returned by `px/submit` or `promesa.core/thread-call` when using Promesa's Java `Executor` adapter on Clojure/JVM (not Babashka).
+  - The promise returned by `px/submit` or `px/run` when using `promesa.exec.bulkhead-v2`.
+
+  Pass the original task promise, not a promise derived from it with `p/fmap` or `p/then`. Both `p/cancel` and `p/abort` can return while the task is still running.
 - Add `:fail-in-order true` to `promesa.core/all`. It reports the first failure in input order without waiting for later inputs. It cannot be combined with `:fail-fast true`, and it does not cancel other inputs.
+- Expand Babashka test coverage to include CSP buffers, `px/submit`, `px/run`, `px/invoke`, and the distinction between non-interrupting cancellation of a submission and interruptive abort of a native future.
 
 ## Version 12.2.0
 
