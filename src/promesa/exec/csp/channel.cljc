@@ -234,8 +234,15 @@
       (when-let [val (pt/-join (take ch))]
         (cons val (chan->seq ch))))))
 
+(defn- retain-active
+  [queue get-handler]
+  (dotimes [_ (mlist/size queue)]
+    (let [entry (mlist/remove-first queue)]
+      (when (pt/-active? (get-handler entry))
+        (mlist/add-last queue entry)))))
+
 (deftype Channel [^:mutable ^:unsynchronized-mutable takes
-                  ^:mutable ^:unsynchronized-mutable puts
+                  puts
                   ^:mutable ^:unsynchronized-mutable error
                   buf closed lock executor add-fn mdata]
 
@@ -270,12 +277,7 @@
           (recur (mlist/add-last result taker))
           (recur result))
         (set! takes result)))
-    (loop [result (mlist/create)]
-      (if-let [[putter val :as item] (mlist/remove-first puts)]
-        (if (pt/-active? putter)
-          (recur (mlist/add-last result item))
-          (recur result))
-        (set! puts result))))
+    (retain-active puts first))
 
   pt/IWriteChannel
   (-put [this val handler]
@@ -473,3 +475,40 @@
               exc
               add-fn
               nil)))
+
+#?(:clj
+   (defn watch-close
+     "Resolve a private signal on native channel close and return an unsubscribe function."
+     [port signal]
+     (when (instance? Channel port)
+       (let [closed (.-closed ^Channel port)
+             key    (Object.)]
+         (add-watch closed key (fn [_ _ _ closed?]
+                                 (when closed?
+                                   (p/resolve signal nil))))
+         (when @closed
+           (p/resolve signal nil))
+         #(remove-watch closed key)))))
+
+#?(:clj
+   (defn result-channel
+     "Return a result channel and its owner's function to close it and refuse queued puts."
+     [executor]
+     (let [ch   (chan nil nil close-with-exception executor)
+           puts (.-puts ^Channel ch)]
+       [ch
+        (fn []
+          (pt/-lock ch)
+          (try
+            (let [pending (mlist/create)]
+              ;; Detach these writes before any close callback can read them.
+              (loop []
+                (when-let [entry (mlist/remove-first puts)]
+                  (mlist/add-last pending entry)
+                  (recur)))
+              (try
+                (pt/-close ch)
+                (finally
+                  (abort executor pending))))
+            (finally
+              (pt/-unlock ch))))])))

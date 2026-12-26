@@ -190,6 +190,19 @@ function for removing the channel from the multiplexer.
 Closed channels are automatically removed from the multiplexer.
 
 
+#### Processing pipelines (JVM)
+
+`pipeline` runs up to `:n` workers and sends their results to `:out` in input order. Each processing function receives a value and a result channel. Close that result channel when processing for the value is complete, and close `:in` when there is no more input.
+
+The returned promise resolves to `nil` after the workers and both internal loops finish. On normal completion, `:out` has accepted every result, even if a consumer has not yet read the values in its buffer. The pipeline closes `:out` unless `:close?` is `false`.
+
+If a worker fails or a native output channel closes early, the pipeline withdraws its waiting transfers and releases writers waiting on its own result channels. It does not close `:in` or interrupt processing functions. A function blocked outside those channels must still return for the pipeline to finish. For a custom output port, the pipeline detects closure when a put returns `false`.
+
+Failures are passed to `:exh` as `(handler out cause)` without waiting for other workers to exit, even if `:out` already closed. They do not reject the termination promise. The default handler closes `:out` with the cause even if `:close?` is `false`, unless `:out` was already closed. A custom handler can leave `:out` open when `:close?` is `false`.
+
+The pipeline uses its own executor for the internal loops. `:typ` controls the processing workers, not those loops.
+
+
 #### Errors
 
 One difference with `core.async`, promesa channels supports the notion of error. The errors

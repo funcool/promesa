@@ -4,7 +4,7 @@
    [promesa.core :as p]
    [promesa.exec :as px]
    [promesa.exec.csp :as sp]
-   #?(:bb [promesa.exec.csp.channel :as chan])
+   #?(:clj [promesa.exec.csp.channel :as chan])
    [promesa.protocols :as pt]
    [promesa.tests.util :as u]))
 
@@ -848,6 +848,36 @@
 
 
 #?(:clj
+   (t/deftest watch-channel-close
+     (let [ch     (sp/chan)
+           view   #?(:bb ch :clj (with-meta ch {:view true}))
+           active (p/deferred)
+           removed (p/deferred)
+           late    (p/deferred)
+           unwatch (chan/watch-close view active)]
+       ((chan/watch-close ch removed))
+       (sp/close ch)
+       (t/is (nil? (deref active 2000 ::timeout)))
+       (t/is (p/pending? removed))
+       ((chan/watch-close view late))
+       (t/is (nil? (deref late 2000 ::timeout)))
+       (unwatch))))
+
+#?(:clj
+   (t/deftest close-result-channel-refuses-pending-puts
+     (doseq [close-first? [false true]]
+       (let [[ch discard] (chan/result-channel (px/resolve-executor :vthread))
+             writer       (sp/put ch :abandoned)]
+         (when close-first?
+           (sp/close ch)
+           (t/is (p/pending? writer)))
+         (discard)
+         (t/is (false? (deref writer 2000 ::timeout)))
+         (t/is (sp/closed? ch))
+         (t/is (nil? (sp/poll ch)))
+         (t/is (false? (sp/offer ch :too-late)))))))
+
+#?(:clj
    (t/deftest merge-propagates-source-error
      (let [ch1 (sp/chan :buf 2)
            ch2 (sp/chan :buf 2)
@@ -876,3 +906,349 @@
        (sp/close ch1)
        (sp/close ch2)
        (t/is (= #{:a :b} @res)))))
+
+#?(:clj
+   (defn- observed-pipeline-port
+     [ch {:keys [reading writing]}]
+     (reify
+       pt/IReadChannel
+       (-take [_ handler]
+         (pt/-take ch handler)
+         (when reading (deliver reading true)))
+
+       pt/IWriteChannel
+       (-put [_ value handler]
+         (pt/-put ch value handler)
+         (when writing (deliver writing true)))
+
+       pt/ICloseable
+       (-closed? [_] (sp/closed? ch))
+       (-close [_] (sp/close ch))
+       (-close [_ cause] (sp/close ch cause)))))
+
+#?(:clj
+   (t/deftest pipeline-completes-only-after-delivery-to-output
+     (doseq [close? [true false]
+             buffered? [true false]]
+       (let [in      (sp/chan :buf 1)
+             out     (if buffered? (sp/chan :buf 1) (sp/chan))
+             writing (promise)]
+         (sp/offer in :value)
+         (sp/close in)
+         (let [done
+               (sp/pipeline :n 1 :in in :close? close?
+                            :out (observed-pipeline-port out {:writing writing})
+                            :f (fn [value result-ch]
+                                 (sp/put! result-ch value)
+                                 (sp/close result-ch)))]
+           (try
+             (t/is (true? (deref writing 2000 ::timeout)))
+             (if buffered?
+               (t/is (nil? (deref done 2000 ::timeout)))
+               (t/is (= ::pending (deref done 100 ::pending))))
+             (t/is (= :value (deref (sp/take out) 2000 ::timeout)))
+             (t/is (nil? (deref done 2000 ::timeout)))
+             (t/is (= close? (sp/closed? out)))
+             (finally
+               (sp/close out))))))))
+
+#?(:clj
+   (t/deftest pipeline-releases-a-blocked-worker-when-another-fails
+     (let [in        (sp/chan :buf 2)
+           out       (sp/chan)
+           cause     (ex-info "worker failed" {})
+           writing   (promise)
+           waiting   (promise)
+           failed-ch (promise)
+           fail-now  (promise)
+           exited    (promise)]
+       (sp/offer in :produce)
+       (sp/offer in :fail)
+       (sp/close in)
+       (let [done
+             (sp/pipeline :n 2 :in in
+                          :out (observed-pipeline-port out {:writing writing})
+                          :f (fn [value result-ch]
+                               (if (= value :produce)
+                                 (let [accepted (volatile! ::unfinished)]
+                                   (try
+                                     (sp/put! result-ch :first)
+                                     (let [put (sp/put result-ch :blocked)]
+                                       (deliver waiting [result-ch put])
+                                       (vreset! accepted (p/join put)))
+                                     (finally
+                                       (sp/close result-ch)
+                                       (deliver exited @accepted))))
+                                 (do
+                                   (deliver failed-ch result-ch)
+                                   (deref fail-now 2000 ::timeout)
+                                   (throw cause)))))]
+         (try
+           (t/is (true? (deref writing 2000 ::timeout)))
+           (let [[_ put] (deref waiting 2000 nil)]
+             (t/is (and put (p/pending? put))))
+           (deliver fail-now true)
+           (t/is (nil? (deref done 2000 ::timeout)))
+           (t/is (false? (deref exited 2000 ::timeout)))
+           (t/is (identical? cause
+                             (try (sp/poll out)
+                                  (catch Throwable error error))))
+           (finally
+             (deliver fail-now true)
+             (when-let [[result-ch put] (deref waiting 0 nil)]
+               (p/cancel put)
+               (sp/close result-ch))
+             (when-let [result-ch (deref failed-ch 0 nil)]
+               (sp/close result-ch))
+             (sp/close out)
+             (p/cancel (sp/take out))))))))
+
+#?(:clj
+   (t/deftest pipeline-preserves-error-notification-and-close-options
+     (doseq [close? [true false]
+             custom? [true false]]
+       (let [in       (sp/chan :buf 1)
+             out      (sp/chan)
+             cause    (java.util.concurrent.CompletionException. (ex-info "worker failed" {}))
+             reported (promise)]
+         (sp/offer in :fail)
+         (sp/close in)
+         (let [done
+               (sp/pipeline :n 1 :in in :out out :close? close?
+                            :exh (when custom? #(deliver reported [%1 %2]))
+                            :f (fn [_ result-ch]
+                                 (try
+                                   (throw cause)
+                                   (finally (sp/close result-ch)))))]
+           (try
+             (t/is (nil? (deref done 2000 ::timeout)))
+             (t/is (= (or close? (not custom?)) (sp/closed? out)))
+             (if custom?
+               (let [[port error] (deref reported 2000 nil)]
+                 (t/is (identical? out port))
+                 (t/is (identical? cause error)))
+               (t/is (identical? cause
+                                 (try (sp/poll out)
+                                      (catch Throwable error error)))))
+             (finally
+               (sp/close out))))))))
+
+#?(:clj
+   (t/deftest pipeline-stops-a-pending-write-when-output-closes
+     (let [in      (sp/chan :buf 1)
+           out     (sp/chan)
+           writing (promise)]
+       (sp/offer in :value)
+       (let [out-port (observed-pipeline-port out {:writing writing})
+             watch    chan/watch-close]
+         ;; Observe the put on the wrapper, but watch the actual channel close.
+         (with-redefs [chan/watch-close (fn [_ signal] (watch out signal))]
+           (let [done
+                 (sp/pipeline :n 1 :in in :out out-port
+                              :f (fn [value result-ch]
+                                   (sp/put! result-ch value)
+                                   (sp/close result-ch)))]
+             (try
+               (t/is (true? (deref writing 2000 ::timeout)))
+               (sp/close out)
+               (t/is (nil? (deref done 2000 ::timeout)))
+               (t/is (nil? (sp/poll out)))
+               (t/is (false? (sp/closed? in)))
+               (t/is (true? (sp/offer in :unclaimed)))
+               (t/is (= :unclaimed (sp/poll in)))
+               (finally
+                 (sp/close in)
+                 (sp/close out)))))))))
+
+#?(:clj
+   (t/deftest pipeline-stops-an-idle-input-when-output-closes
+     (doseq [closed-before-start? [false true]]
+       (let [in      (if closed-before-start? (sp/chan :buf 1) (sp/chan))
+             out     (sp/chan)
+             reading (promise)
+             cause   (ex-info "consumer closed output" {})]
+         (when closed-before-start?
+           (sp/offer in :already-buffered)
+           (sp/close out cause))
+         (let [done
+               (sp/pipeline :n 1 :in (observed-pipeline-port in {:reading reading}) :out out
+                            :f (fn [_ result-ch] (sp/close result-ch)))]
+           (try
+             (when-not closed-before-start?
+               (t/is (true? (deref reading 2000 ::timeout)))
+               (sp/close out cause))
+             (t/is (nil? (deref done 2000 ::timeout)))
+             (t/is (identical? cause (chan/channel-error out)))
+             (t/is (false? (sp/closed? in)))
+             (if closed-before-start?
+               (t/is (= :already-buffered (sp/poll in)))
+               (t/is (false? (sp/offer in :unclaimed))))
+             (finally
+               (sp/close in)
+               (sp/close out))))))))
+
+#?(:clj
+   (t/deftest pipeline-notifies-failure-before-waiting-for-other-workers
+     (let [in       (sp/chan :buf 2)
+           out      (sp/chan)
+           waiting  (promise)
+           release  (promise)
+           reported (promise)
+           cause    (ex-info "worker failed" {})]
+       (sp/offer in :wait)
+       (sp/offer in :fail)
+       (sp/close in)
+       (let [done
+             (sp/pipeline :n 2 :in in :out out
+                          :exh (fn [_ error]
+                                 (deliver reported error)
+                                 (deliver release true))
+                          :f (fn [value result-ch]
+                               (try
+                                 (if (= value :wait)
+                                   (do (deliver waiting true)
+                                       (deref release 5000 ::timeout))
+                                   (when (true? (deref waiting 2000 ::timeout))
+                                     (throw cause)))
+                                 (finally (sp/close result-ch)))))]
+         (try
+           (t/is (identical? cause (deref reported 1000 ::pending)))
+           (t/is (nil? (deref done 2000 ::timeout)))
+           (finally
+             (deliver release true)
+             (sp/close out)))))))
+
+#?(:clj
+   (t/deftest pipeline-notifies-a-worker-failure-after-output-closes
+     (let [in       (sp/chan :buf 1)
+           out      (sp/chan)
+           started  (promise)
+           release  (promise)
+           reported (promise)
+           cause    (ex-info "worker failed" {})
+           external (ex-info "consumer closed output" {})]
+       (sp/offer in :value)
+       (sp/close in)
+       (let [done
+             (sp/pipeline :n 1 :in in :out out
+                          :exh (fn [_ error] (deliver reported error))
+                          :f (fn [_ result-ch]
+                               (try
+                                 (deliver started true)
+                                 (deref release 5000 ::timeout)
+                                 (throw cause)
+                                 (finally (sp/close result-ch)))))]
+         (try
+           (t/is (true? (deref started 2000 ::timeout)))
+           (sp/close out external)
+           (deliver release true)
+           (t/is (nil? (deref done 2000 ::timeout)))
+           (t/is (identical? cause (deref reported 0 ::missing)))
+           (t/is (identical? external (chan/channel-error out)))
+           (finally
+             (deliver release true)
+             (sp/close out)))))))
+
+#?(:clj
+   (t/deftest pipeline-output-close-does-not-depend-on-callback-executor
+     (let [in      (sp/chan)
+           out     (sp/chan)
+           reading (promise)
+           inline
+           (reify pt/IExecutor
+             (-exec! [_ f] (f))
+             (-submit! [_ f] (p/resolved (f))))
+
+           done
+           (binding [sp/*executor* inline]
+             (sp/pipeline :n 1 :in (observed-pipeline-port in {:reading reading}) :out out
+                          :f (fn [_ result-ch] (sp/close result-ch))))]
+       (try
+         (t/is (true? (deref reading 2000 ::timeout)))
+         (sp/close out)
+         (t/is (nil? (deref done 1000 ::pending)))
+         (t/is (false? (sp/closed? in)))
+         (finally
+           (sp/close in)
+           (sp/close out))))))
+
+#?(:clj
+   (t/deftest pipeline-drains-results-in-input-order
+     (let [in              (sp/chan :buf 2)
+           out             (sp/chan :buf 2)
+           second-produced (promise)]
+       (sp/offer in false)
+       (sp/offer in :second)
+       (sp/close in)
+       (let [done
+             (sp/pipeline :n 2 :in in :out out
+                          :f (fn [value result-ch]
+                               (if (false? value)
+                                 (do
+                                   (sp/put! result-ch (deref second-produced 2000 ::timeout))
+                                   (sp/close result-ch))
+                                 (do
+                                   (sp/put result-ch value)
+                                   (sp/close result-ch)
+                                   (deliver second-produced false)))))]
+         (try
+           (t/is (nil? (deref done 2000 ::timeout)))
+           (t/is (= [false :second nil] (repeatedly 3 #(sp/poll out))))
+           (finally
+             (sp/close out)))))))
+
+#?(:clj
+   (t/deftest pipeline-handles-stage-dispatch-rejection
+     (let [in    (sp/chan)
+           out   (sp/chan)
+           cause (ex-info "pipeline executor rejected a stage" {})
+           executor
+           (reify pt/IExecutor
+             (-exec! [_ _] (throw cause))
+             (-submit! [_ _] (throw cause)))]
+       (with-redefs [px/default-thread-executor (delay executor)]
+         (let [done
+               (sp/pipeline :typ :thread :n 1 :in in :out out
+                            :f (fn [_ result-ch] (sp/close result-ch)))]
+           (try
+             (t/is (nil? (deref done 2000 ::timeout)))
+             (t/is (identical? cause (chan/channel-error out)))
+             (t/is (false? (sp/closed? in)))
+             (finally
+               (sp/close in)
+               (sp/close out))))))))
+
+#?(:clj
+   (t/deftest pipeline-reports-the-original-cause-of-a-transfer-failure
+     (doseq [fail-read? [true false]]
+       (let [in    (sp/chan :buf 1)
+             out   (sp/chan)
+             cause (java.util.concurrent.ExecutionException. (ex-info "transfer failed" {}))
+             port
+             (if fail-read?
+               out
+               (reify
+                 pt/IReadChannel
+                 (-take [_ handler] (pt/-take out handler))
+
+                 pt/IWriteChannel
+                 (-put [_ _ _] (throw cause))
+
+                 pt/ICloseable
+                 (-closed? [_] (sp/closed? out))
+                 (-close [_] (sp/close out))
+                 (-close [_ error] (sp/close out error))))]
+         (if fail-read?
+           (sp/close in cause)
+           (sp/offer in :value))
+         (let [done
+               (sp/pipeline :n 1 :in in :out port
+                            :f (fn [value result-ch]
+                                 (sp/put! result-ch value)
+                                 (sp/close result-ch)))]
+           (try
+             (t/is (nil? (deref done 2000 ::timeout)))
+             (t/is (identical? cause (chan/channel-error out)))
+             (finally
+               (sp/close in)
+               (sp/close out))))))))

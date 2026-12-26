@@ -661,6 +661,130 @@
   (untap mult ch))
 
 #?(:clj
+   (do
+     (defn- pipeline-select
+       [stop-ch port]
+       (let [failure (atom nil)
+             op
+             (alts*-internal [stop-ch port] {:priority true} failure)]
+         (try
+           (first (p/join op))
+           (catch InterruptedException cause
+             (p/cancel op)
+             (throw cause))
+           (catch Throwable cause
+             (throw (or (:cause @failure) (join-cause cause)))))))
+
+     (defn- pipeline-feed
+       [stop-ch in jobs-ch results-ch live event executor]
+       (try
+         (loop []
+           (when (p/pending? event)
+             (when-some [value (pipeline-select stop-ch in)]
+               (let [[result-ch discard :as result]
+                     (channel/result-channel executor)
+
+                     [previous _]
+                     (swap-vals! live #(some-> % (conj discard)))]
+                 (when (and (some? previous)
+                            (pipeline-select stop-ch [jobs-ch [value result-ch]])
+                            (pipeline-select stop-ch [results-ch result]))
+                   (recur))))))
+         (finally
+           (close jobs-ch)
+           (close results-ch))))
+
+     (defn- pipeline-forward
+       [stop-ch results-ch out live event]
+       (loop []
+         (when-let [[result-ch discard] (pipeline-select stop-ch results-ch)]
+           (let [drained?
+                 (loop []
+                   (if-some [value (pipeline-select stop-ch result-ch)]
+                     (if (pipeline-select stop-ch [out value])
+                       (recur)
+                       false)
+                     true))]
+             (if drained?
+               (do
+                 (swap! live #(some-> % (disj discard)))
+                 (recur))
+               (p/resolve event nil))))))
+
+     (defn- pipeline-start-stage
+       [executor event report f]
+       (if (p/pending? event)
+         (let [task
+               (p/thread-call executor
+                              (fn []
+                                (try
+                                  (when (p/pending? event)
+                                    (f))
+                                  nil
+                                  (catch Throwable cause
+                                    cause))))]
+           (p/handle task
+                     (fn [failure rejection]
+                       (when-let [cause (or rejection failure)]
+                         ;; Stop and reporting are independent: another stage
+                         ;; may need the handler to run before it can exit.
+                         (p/resolve event nil)
+                         (p/vthread (report cause))))))
+         (p/resolved nil)))
+
+     (defn- pipeline-report
+       [out close? exh cause]
+       ((or exh close-with-exception) out cause)
+       (when (and close? (not (closed? out)))
+         (close out)))
+
+     (defn- pipeline-run
+       [typ n in out f close? exh]
+       (let [executor   (px/resolve-executor :vthread)
+             stop-ch    (chan :exc executor)
+             jobs-ch    (chan :buf n :exc executor)
+             results-ch (chan :buf n :exc executor)
+             live       (atom #{})
+             event      (p/deferred)
+             unwatch    (channel/watch-close out event)
+             report     (partial pipeline-report out close? exh)
+
+             outcome
+             (try
+               (let [feed
+                     (pipeline-start-stage executor event report
+                                           #(pipeline-feed stop-ch in jobs-ch results-ch live event executor))
+
+                     forward
+                     (pipeline-start-stage executor event report
+                                           #(pipeline-forward stop-ch results-ch out live event))
+
+                     worker
+                     (fn []
+                       (loop []
+                         (when (p/pending? event)
+                           (when-let [[value result-ch] (pipeline-select stop-ch jobs-ch)]
+                             (f value result-ch)
+                             (recur)))))
+
+                     stages
+                     (p/wait-all* (into [feed forward]
+                                        (map (fn [_] (pipeline-start-stage typ event report worker)))
+                                        (range n)))]
+                 (p/fnly (fn [_ _] (p/resolve event ::completed)) stages)
+                 (let [outcome (p/join event)
+                       [pending _] (reset-vals! live nil)]
+                   (close stop-ch)
+                   (when-not (= outcome ::completed)
+                     (run! (fn [discard] (discard)) pending))
+                   (p/join stages)
+                   outcome))
+               (finally
+                 (when unwatch (unwatch))))]
+         (when (and close? (= outcome ::completed))
+           (close out))))))
+
+#?(:clj
 (defn pipeline
   "Create a processing pipeline with the ability to specify the process
   function `proc-fn`, the type of concurrency primitive to
@@ -670,16 +794,23 @@
   result channel; the result channel should be closed once the
   processing unit is finished.
 
-  By default the output channel is closed when pipeline is terminated,
-  but it can be specified by user using the `:close?` parameter.
+  On success the output channel is closed unless `:close?` is false.
+  Failures go to `:exh` with the output channel and the cause, without
+  waiting for other workers to exit and even if the output already closed.
+  The default handler closes the output with the cause, regardless of
+  `:close?`, unless the output was already closed.
 
-  Returns a promise which will be resolved once the pipeline is
-  terminated.
+  Returns a promise that resolves to nil after both loops and all workers
+  have finished. Output values must be accepted by `out`, but buffered
+  values need not have been read. A worker failure or an early close of a
+  native output channel stops pending transfers owned by the pipeline.
+  This does not interrupt the user function or close the input channel.
+  A user function blocked outside the pipeline's channels must still return.
 
   Example:
 
     (def inp (sp/chan))
-    (def out (sp/chan (map inc)))
+    (def out (sp/chan :buf 1 :xf (map inc)))
 
     (sp/pipeline :typ :vthread
                  :close? true
@@ -690,72 +821,32 @@
 
     (sp/go
       (loop []
-        (when-let [val (sp/<! out)]
+        (when-some [val (sp/<! out)]
           (prn \"RES:\" val)
           (recur)))
       (prn \"RES: END\"))
 
-    (p/join (sp/onto-chan! inp [\"1\" \"2\" \"3\" \"4\"] true))
-
-  Internally, uses 2 vthreads for pipeline internals processing.
+    (p/join (sp/onto-chan inp [1 2 3 4]))
 
   EXPERIMENTAL: API subject to be changed or removed in future
   releases."
   [& {:keys [typ in out f close? n exh] :or {typ :thread close? true}}]
   (assert (pos? n) "the worker number should be positive number")
   (assert (chan? in) "`in` parameter is required")
-  (assert (chan? out) "`outpu` parameter is required")
+  (assert (chan? out) "`out` parameter is required")
   (assert (fn? f) "`f` parameter is required")
   (assert (#{:thread :vthread} typ) "invalid value on `typ` parameter")
 
-  (let [jch (chan :buf n)
-        rch (chan :buf n)
-        xfm (comp
-             (map (fn [i]
-                    #(try
-                       (loop []
-                         (when-let [[val rch] (<! jch)]
-                           (f val rch)
-                           (recur)))
-                       (catch Throwable cause
-                         (close jch)
-                         (close rch)
-                         (let [exh (or exh close-with-exception)]
-                           (exh out cause)
-                           (when (and close? (not (closed? out)))
-                             (close out)))))))
-
-             (map (fn [f]
-                    (p/thread-call typ f))))]
-
-     (go-loop []
-       (if-let [val (<! in)]
-         (let [res-ch (chan)]
-           (if (>! jch [val res-ch])
-             (if (>! rch res-ch)
-               (recur)
-               (close jch))
-             (close rch)))
-         (do
-           (close rch)
-           (close jch))))
-
-     (go-loop []
-       (if-let [rch' (<! rch)]
-         (do
-           (loop []
-             (when-let [val (<! rch')]
-               (if (>! out val)
-                 (recur)
-                 (do
-                   (close jch)
-                   (close rch)))))
-           (recur))
-         (when close?
-           (close out))))
-
-     (-> (into #{} xfm (range n))
-         (p/wait-all*)))))
+  (let [started (volatile! false)
+        coordinator
+        (p/vthread
+          (vreset! started true)
+          (pipeline-run typ n in out f close? exh))]
+    (p/wait-all*
+     [(p/fnly (fn [_ cause]
+                (when (and cause (not @started))
+                  (pipeline-report out close? exh cause)))
+              coordinator)]))))
 
 #?(:clj
 (defn merge
