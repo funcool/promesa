@@ -499,7 +499,7 @@
 (t/deftest all-fail-fast-rejects-early
   (let [d1     (p/deferred)
         d2     (p/deferred)
-        agg    (p/all [d1 d2] :fail-fast true)
+        agg    (p/all [d1 d2] :fail-fast true :fail-in-order false)
         agg-ok (p/all [(p/resolved 2) (p/resolved 1)] :fail-fast true)]
     (p/reject! d2 (ex-info "second" {}))
     #?(:clj
@@ -528,39 +528,217 @@
          nil))))
 
 (t/deftest all-empty-resolves-empty
-  #?(:clj
-     (do
-       (t/is (= [] (p/await (p/all []) 2000 ::timeout)))
-       (t/is (= [] (p/await (p/all [] :fail-fast true) 2000 ::timeout))))
-     :cljs
-     (t/async done
-       (let [a1 (p/all [])
-             a2 (p/all [] :fail-fast true)]
-         (->> (p/wait-all a1 a2)
-              (p/fnly (fn [_ _]
-                        (t/is (= [] (p/extract a1)))
-                        (t/is (= [] (p/extract a2)))
-                        (done))))
-          nil))))
+  (let [aggregates [(p/all [])
+                    (p/all [] :fail-fast true)
+                    (p/all [] :fail-in-order true)]]
+    #?(:clj
+       (doseq [agg aggregates]
+         (t/is (= [] (p/await agg 2000 ::timeout))))
+       :cljs
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (doseq [agg aggregates]
+              (t/is (p/resolved? agg))
+              (t/is (= [] (p/extract agg))))
+            (done))
+          0)
+         nil))))
+
+(t/deftest all-rejects-conflicting-options-before-reading-inputs
+  (let [read-inputs (atom 0)
+        converted   (atom 0)
+        factory     (reify pt/IPromiseFactory
+                      (-promise [_]
+                        (swap! converted inc)
+                        (p/resolved :value)))
+        inputs      (lazy-seq
+                     (swap! read-inputs inc)
+                     (list factory))]
+    (doseq [promises [[] inputs [factory]]]
+      (t/is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs cljs.core.ExceptionInfo)
+                              #":fail-fast.*:fail-in-order"
+                              (p/all promises :fail-fast true :fail-in-order true))))
+    (t/is (zero? @read-inputs))
+    (t/is (zero? @converted))))
+
+(t/deftest all-fail-in-order-rejects-before-pending-suffix
+  (let [a     (p/deferred)
+        b     (p/deferred)
+        cause (ex-info "first" {})
+        agg   (p/all [a b] :fail-in-order true :fail-fast false)
+        check (fn []
+                (t/is (p/rejected? agg))
+                (t/is (identical? cause (p/extract agg)))
+                (t/is (p/pending? b))
+                (t/is (not (p/cancelled? b)))
+                (p/resolve b :still-running)
+                (t/is (= :still-running (p/extract b))))]
+    #?(:cljs (p/handle agg (fn [_ _] nil)))
+    (p/reject a cause)
+    #?(:clj (check)
+       :cljs
+       (t/async done
+         (js/setTimeout (fn [] (check) (done)) 0)
+         nil))))
+
+(t/deftest all-fail-in-order-prefers-the-first-rejection-in-input-order
+  (let [cases (mapv (fn [reject-a?]
+                      (let [a       (p/deferred)
+                            b       (p/deferred)
+                            c       (p/deferred)
+                            cause-a (ex-info "A" {})
+                            cause-b (ex-info "B" {})
+                            agg     (p/all [a b c] :fail-in-order true)]
+                        #?(:cljs (p/handle agg (fn [_ _] nil)))
+                        (p/reject b cause-b)
+                        {:a a :c c :agg agg
+                         :rejection (when reject-a? cause-a)
+                         :expected (if reject-a? cause-a cause-b)}))
+                    [true false])
+        finish-a (fn []
+                   (doseq [{:keys [a agg rejection]} cases]
+                     (t/is (p/pending? agg))
+                     (if rejection
+                       (p/reject a rejection)
+                       (p/resolve a :ok))))
+        check    (fn []
+                   (doseq [{:keys [c agg expected]} cases]
+                     (t/is (p/rejected? agg))
+                     (t/is (identical? expected (p/extract agg)))
+                     (t/is (p/pending? c))))]
+    #?(:clj (do (finish-a) (check))
+       :cljs
+       (t/async done
+         (js/setTimeout
+          (fn []
+            (finish-a)
+            (js/setTimeout (fn [] (check) (done)) 0))
+          0)
+         nil))))
+
+(t/deftest all-fail-in-order-preserves-success-values-in-input-order
+  (let [a      (p/deferred)
+        b      (p/deferred)
+        c      (p/deferred)
+        nested (p/deferred)
+        agg    (p/all [a b c] :fail-in-order true)
+        check  (fn []
+                 (t/is (p/resolved? agg))
+                 (t/is (= [nil false nested] (p/extract agg)))
+                 (t/is (vector? (p/extract agg)))
+                 (t/is (p/pending? nested)))]
+    (p/resolve c nested)
+    (p/resolve b false)
+    (p/resolve a nil)
+    #?(:clj (check)
+       :cljs
+       (t/async done
+         (js/setTimeout (fn [] (check) (done)) 0)
+         nil))))
+
+#?(:clj
+   (t/deftest all-fail-in-order-with-adjacent-inputs-on-distinct-threads
+     (let [a        (p/deferred)
+           b        (p/deferred)
+           cause-a  (ex-info "A" {})
+           cause-b  (ex-info "B" {})
+           agg      (p/all [a b] :fail-in-order true)
+           ready    (promise)
+           release  (promise)
+           worker-a (future
+                      (deliver ready true)
+                      (when (= :go (deref release 2000 ::timeout))
+                        (p/reject a cause-a)
+                        (Thread/currentThread)))]
+       (let [thread-b
+             (try
+               (t/is (true? (deref ready 2000 ::timeout)))
+               (let [worker-b (future
+                                (p/reject b cause-b)
+                                (Thread/currentThread))]
+                 (deref worker-b 2000 ::timeout))
+               (finally
+                 (t/is (p/pending? agg))
+                 (deliver release :go)))
+             thread-a
+             (deref worker-a 2000 ::timeout)]
+         (t/is (instance? Thread thread-a))
+         (t/is (instance? Thread thread-b))
+         (t/is (not (identical? thread-a thread-b)))
+         (t/is (identical? cause-a (ex-cause (p/await agg 2000 ::timeout))))))))
 
 #?(:cljs
-   (deftype AllPromiseFactory []
-     pt/IPromiseFactory
-     (-promise [_] (p/resolved :factory))))
+   (t/deftest all-fail-in-order-preserves-falsy-rejections
+     (t/async done
+       (let [cases (mapv (fn [cause]
+                           (let [agg (p/all [(p/resolved :ok)
+                                             (p/rejected cause)
+                                             (p/deferred)]
+                                            :fail-in-order true)]
+                             (p/handle agg (fn [_ _] nil))
+                             [cause agg]))
+                         [nil false])]
+         (js/setTimeout
+          (fn []
+            (doseq [[cause agg] cases]
+              (t/is (p/rejected? agg))
+              (t/is (identical? cause (p/extract agg))))
+            (done))
+          0)
+         nil))))
+
+#?(:cljs
+   (t/deftest all-fail-in-order-observes-inputs-before-and-after-aggregate-rejection
+     (t/async done
+       (let [reports   (atom [])
+             previous  (pu/set-unhandled-rejection-handler!
+                        (fn [cause _] (swap! reports conj cause)))
+             a         (p/deferred)
+             b         (p/deferred)
+             c         (p/deferred)
+             cause     (ex-info "B" {})
+             agg       (p/all [a b c] :fail-in-order true)
+             early     (p/rejected (ex-info "early" {}))
+             later     (p/deferred)
+             early-agg (p/all [early later] :fail-in-order true)]
+         (p/handle agg (fn [_ _] nil))
+         (p/handle early-agg (fn [_ _] nil))
+         (p/reject b cause)
+         (-> (p/let [_ (p/delay 0)
+                     _ (do (t/is (empty? @reports))
+                           (t/is (p/pending? agg))
+                           (t/is (p/rejected? early-agg))
+                           (p/resolve a :ok)
+                           (p/delay 0))
+                     _ (do (t/is (p/rejected? agg))
+                           (t/is (identical? cause (p/extract agg)))
+                           (p/reject c (ex-info "C" {}))
+                           (p/reject later (ex-info "late" {}))
+                           (p/delay 0))]
+               (t/is (empty? @reports)))
+             (p/handle (fn [_ error]
+                         (pu/set-unhandled-rejection-handler! previous)
+                         (t/is (nil? error))
+                         (done))))
+         nil))))
 
 #?(:cljs
    (t/deftest all-assimilates-foreign-thenables
      (t/async done
-       (let [cause (js/Error. "foreign")
+       (let [cause            (js/Error. "foreign")
              resolve-thenable #js {:then (fn [resolve _]
-                                          (js/setTimeout #(resolve :value) 10))}
-             reject-thenable #js {:then (fn [_ reject]
-                                         (js/setTimeout #(reject cause) 10))}
-             wrapped (p/resolved resolve-thenable)
-             factory (AllPromiseFactory.)
-             _       (aset factory "then" (fn [resolve _] (resolve :wrong)))
-             success (mapv #(p/all [resolve-thenable wrapped factory] :fail-fast %) [false true])
-             failed  (mapv #(p/all [reject-thenable] :fail-fast %) [false true])]
+                                           (js/queueMicrotask #(resolve :value)))}
+             reject-thenable  #js {:then (fn [_ reject]
+                                           (js/queueMicrotask #(reject cause)))}
+             wrapped          (p/resolved resolve-thenable)
+             factory          (reify pt/IPromiseFactory
+                                (-promise [_] (p/resolved :factory)))
+             _                (aset factory "then" (fn [resolve _] (resolve :wrong)))
+             native           (js/Promise.resolve :native)
+             modes            [[:fail-fast false] [:fail-fast true] [:fail-in-order true]]
+             success          (mapv #(apply p/all [resolve-thenable wrapped factory native] %) modes)
+             failed           (mapv #(apply p/all [reject-thenable] %) modes)]
          (doseq [p failed]
            (p/handle p (fn [_ _] nil)))
          (t/is (every? p/pending? success))
@@ -569,18 +747,19 @@
             (doseq [p success]
               (t/is (= :value (first (p/extract p))))
               (t/is (identical? resolve-thenable (second (p/extract p))))
-              (t/is (= :factory (nth (p/extract p) 2))))
+              (t/is (= :factory (nth (p/extract p) 2)))
+              (t/is (= :native (nth (p/extract p) 3))))
             (doseq [p failed]
               (t/is (p/rejected? p))
               (t/is (identical? cause (p/extract p))))
             (done))
-          50)
+          0)
          nil))))
 
-(t/deftest all-fail-fast-false-waits-for-all
+(t/deftest all-with-both-options-false-waits-for-all
   (let [d1  (p/deferred)
         d2  (p/deferred)
-        agg (p/all [d1 d2] :fail-fast false)]
+        agg (p/all [d1 d2] :fail-fast false :fail-in-order false)]
     (p/reject! d2 (ex-info "second" {}))
     #?(:clj
        (do

@@ -370,14 +370,24 @@
   Will print to out `:first-promise, :second-promise`.
 
   By default the resulting promise settles only after every element
-  has settled, on both platforms: it resolves with the element values
-  in input order, or, if at least one of the promises is rejected,
-  rejects with the cause of the first rejected element in input
-  order. Pass `:fail-fast true` to reject as soon as a rejection is
-  observed instead; a successful result still waits for every
-  element. Remaining elements are not cancelled in either mode."
-  [promises & {:keys [fail-fast] :or {fail-fast false}}]
-  (impl/all promises :fail-fast fail-fast))
+  has settled. It rejects with the cause of the first rejected element
+  in input order, if any.
+
+  Pass `:fail-fast true` to reject as soon as a rejection is observed.
+  Pass `:fail-in-order true` to observe all inputs immediately but
+  reject only once every element before the rejected element has
+  resolved. Elements after that rejection do not delay it.
+
+  A successful result always waits for every element and returns a
+  vector of values in input order. Rejecting the result does not cancel
+  any input. If both options are true, this function throws before reading
+  the inputs. Passing false for either option is the same as omitting it."
+  [promises & {:keys [fail-fast fail-in-order]
+               :or   {fail-fast false fail-in-order false}}]
+  (when (and fail-fast fail-in-order)
+    (throw (ex-info ":fail-fast and :fail-in-order cannot both be true"
+                    {:fail-fast fail-fast :fail-in-order fail-in-order})))
+  (impl/all promises :fail-fast fail-fast :fail-in-order fail-in-order))
 
 (defn race
   [promises]

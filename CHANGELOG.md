@@ -1,5 +1,10 @@
 # Changelog #
 
+## Unreleased
+
+- On Clojure/JVM with a Java `Executor`, cancelling the original promise from `px/submit` prevents a queued task from starting if cancellation wins, or requests interruption if the task is running. This also applies to `promesa.core/thread-call` on a Java executor. Cancellation does not wait for the task to exit.
+- Add `:fail-in-order true` to `promesa.core/all`. It reports the first failure in input order without waiting for later inputs. It cannot be combined with `:fail-fast true`, and it does not cancel other inputs.
+
 ## Version 12.2.0
 
 - Add [`promesa.exec.bulkhead-v2`](doc/bulkhead-v2.md), an experimental JVM dispatcher with bounded admission and concurrency independent of its destination executor. `px/submit`, `px/run`, and `px/invoke` report dispatch rejections even after admission, and closing the dispatcher does not shut down a shared executor.

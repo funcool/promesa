@@ -80,30 +80,74 @@
        (pt/-promise v)
        (impl/create v))))
 
+#?(:clj
+   (defn- all-in-order
+     [promises]
+     (let [outcomes
+           (mapv #(pt/-hmap % vector) promises)
+
+           result
+           (CompletableFuture.)
+
+           append-outcome
+           (fn [values [value cause]]
+             (if cause
+               ;; Publish the original cause and stop consuming outcomes.
+               (do
+                 (.completeExceptionally result cause)
+                 nil)
+               (conj values value)))]
+       ;; Observe all inputs before traversing the prefix. Only the next
+       ;; outcome links to the aggregate; pending suffix inputs do not
+       ;; retain a rejected aggregate.
+       (-> (reduce (fn [prefix outcome]
+                     (pt/-mcat prefix
+                               (fn [values]
+                                 (if (nil? values)
+                                   (resolved nil)
+                                   (pt/-fmap outcome #(append-outcome values %))))))
+                   (resolved [])
+                   outcomes)
+           (pt/-hmap (fn [values cause]
+                       (cond
+                         cause (.completeExceptionally result cause)
+                         (some? values) (.complete result values)))))
+       result)))
+
 (defn all
-  [promises & {:keys [fail-fast] :or {fail-fast false}}]
-  #?(:cljs (-> (impl/all (into-array (map all-promise promises)) fail-fast)
-               (pt/-fmap vec))
+  [promises & {:keys [fail-fast fail-in-order]
+               :or   {fail-fast false fail-in-order false}}]
+  #?(:cljs (let [promises (into-array (map all-promise promises))]
+             (pt/-fmap (if fail-in-order
+                         (impl/allInOrder promises)
+                         (impl/all promises fail-fast))
+                       vec))
      :clj (let [promises (vec (map pt/-promise promises))]
-            (if fail-fast
-              (let [result    (CompletableFuture.)
-                    results   (object-array (count promises))
-                    remaining (atom (count promises))
-                    failed    (atom false)]
-                (if (zero? (count promises))
-                  (.complete ^CompletableFuture result [])
-                  (doseq [[idx p] (map-indexed vector promises)]
-                    (pt/-hmap p (fn [v cause]
-                                  (if cause
-                                    (when (compare-and-set! failed false true)
-                                      (.completeExceptionally ^CompletableFuture result cause))
-                                    (aset ^objects results idx v))
-                                  (when (and (zero? (swap! remaining dec))
-                                             (compare-and-set! failed false true))
-                                    (.complete ^CompletableFuture result (vec results)))))))
-                result)
-              (-> (CompletableFuture/allOf (into-array CompletableFuture promises))
-                  (pt/-fmap (fn [_] (mapv pt/-extract promises))))))))
+             (cond
+               fail-in-order
+               (all-in-order promises)
+
+               fail-fast
+               (let [result    (CompletableFuture.)
+                     results   (object-array (count promises))
+                     remaining (atom (count promises))
+                     failed    (atom false)]
+                 (if (zero? (count promises))
+                   (.complete ^CompletableFuture result [])
+                   (doseq [[idx p] (map-indexed vector promises)]
+                     (pt/-hmap p (fn [v cause]
+                                   (if cause
+                                     (when (compare-and-set! failed false true)
+                                       (.completeExceptionally ^CompletableFuture result cause))
+                                     (aset ^objects results idx v))
+                                   (when (and (zero? (swap! remaining dec))
+                                              (compare-and-set! failed false true))
+                                     (.complete ^CompletableFuture result (vec results)))))))
+                 result)
+
+               :else
+               (-> (CompletableFuture/allOf (into-array CompletableFuture promises))
+                   (pt/-fmap (fn [_] (mapv pt/-extract promises))))))))
 
 (defn race
   [promises]

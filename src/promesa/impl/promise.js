@@ -573,6 +573,41 @@ goog.scope(function() {
     return deferred;
   };
 
+  self.allInOrder = function allInOrder (promises) {
+    const deferred = self.deferred();
+    const size = promises.length;
+    if (size === 0) {
+      deferred.resolve([]);
+      return deferred;
+    }
+
+    let batch = {deferred, states: new Array(size).fill(PENDING), values: new Array(size)};
+    let cursor = 0;
+    promises.forEach((item, index) => {
+      const coerced = self.coerce(item);
+      coerced.handle((v, c) => {
+        if (batch === null) return;
+        const {deferred, states, values} = batch;
+        const state = coerced[STATE];
+        states[index] = state;
+        values[index] = state === REJECTED ? c : v;
+
+        while (cursor < size && states[cursor] === RESOLVED) {
+          cursor += 1;
+        }
+        // Do not retain the aggregate or its values on pending inputs.
+        if (cursor === size) {
+          batch = null;
+          deferred.resolve(values);
+        } else if (states[cursor] === REJECTED) {
+          batch = null;
+          deferred.reject(values[cursor]);
+        }
+      });
+    });
+    return deferred;
+  };
+
   self.create = function create (promise) {
     if (promise instanceof PromiseImpl) {
       return promise;

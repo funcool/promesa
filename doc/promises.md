@@ -506,15 +506,9 @@ time. To help with that, _promesa_ also provides the `all` helper.
               (do-something-with-results result1 result2))))
 ```
 
-By default, `p/all` waits for every promise in the collection to settle before
-settling its own result, with the same timing on the JVM and ClojureScript. If
-every promise resolves, the result is a vector with the values in collection
-order, regardless of the order in which they finished. If one or more promises
-reject, the aggregate rejects only after all of them have settled, with the
-cause of the first rejected promise in collection order.
+By default, `p/all` waits for every input to settle. If one or more inputs reject, the aggregate rejects with the cause of the first rejected input in collection order.
 
-Pass `:fail-fast true` when a rejection should not wait for the remaining
-promises:
+Pass `:fail-fast true` to reject with the first observed rejection, even if an earlier input is still pending. If all the inputs have already settled, handlers are attached in collection order, so the first rejected input in that order wins.
 
 ```clojure
 (p/all [(do-some-io)
@@ -522,19 +516,17 @@ promises:
        :fail-fast true)
 ```
 
-With `:fail-fast true`, the aggregate rejects as soon as a rejection is
-observed, with that rejection's cause; if the promises were already settled,
-handlers are attached in collection order, so the earliest rejected element in
-the collection wins. A successful result is unchanged: it still waits for
-every promise and returns the values in collection order. In either mode, the
-remaining promises are not cancelled and keep running to completion.
+Pass `:fail-in-order true` to reject with the cause of the first rejected input in collection order without waiting for later inputs. All inputs are observed immediately. For example, if `b` rejects while `a` is pending, the aggregate waits for `a`. If `a` resolves, `b`'s cause wins; if `a` rejects, its cause wins. A pending `c` does not delay either rejection.
 
-Use `p/race` when the first settled outcome (success or rejection) is enough,
-`p/any` when the first successful result is enough, and `p/wait-all*` when you
-only need to know that every promise finished, regardless of its outcome.
+```clojure
+(p/all [a b c] :fail-in-order true)
+```
 
-Is up to the user properly handle concurrency, `p/all` does not launches additional threads
-of execution.
+Passing both options as `true` throws immediately, before reading or converting any inputs. Passing `false` for either option is the same as omitting it.
+
+In every mode, success waits for all inputs and returns a vector of values in collection order (or `[]` for an empty collection). `p/all` does not start threads, serialize work, or cancel the inputs when the aggregate rejects.
+
+Use `p/race` when the first settled outcome (success or rejection) is enough, `p/any` when the first successful result is enough, and `p/wait-all*` when you only need to know that every promise finished, regardless of its outcome.
 
 
 ### `plet` macro

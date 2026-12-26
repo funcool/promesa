@@ -13,7 +13,8 @@
    java.util.concurrent.ExecutionException
    java.util.concurrent.Executor
    java.util.concurrent.RejectedExecutionException
-   java.util.concurrent.ThreadFactory))
+   java.util.concurrent.ThreadFactory
+   java.util.concurrent.atomic.AtomicReference))
 
 (t/use-fixtures
   :each
@@ -124,12 +125,20 @@
           (before-interrupt)
           (proxy-super interrupt))))))
 
+(defn- unprintable-failure
+  []
+  (proxy [RuntimeException] ["unprintable failure"]
+    (toString []
+      (throw (IllegalStateException. "cannot format failure")))))
+
 (t/deftest submit-cancel-skips-queued-task
   (let [queued (promise)
         ran    (promise)
         result (px/submit (queued-executor queued) #(deliver ran true))]
     (p/cancel result)
-    (.run ^Runnable @queued)
+    (let [command (deref queued 5000 ::timeout)]
+      (when (t/is (instance? Runnable command))
+        (.run ^Runnable command)))
     (t/is (not (realized? ran)))
     (t/is (p/cancelled? result))))
 
@@ -138,9 +147,11 @@
         ran    (promise)
         result (px/submit (queued-executor queued) #(deliver ran true))]
     (p/resolve result :external)
-    (.run ^Runnable @queued)
+    (let [command (deref queued 5000 ::timeout)]
+      (when (t/is (instance? Runnable command))
+        (.run ^Runnable command)))
     (t/is (not (realized? ran)))
-    (t/is (= :external @result))))
+    (t/is (= :external (p/await result 5000 ::timeout)))))
 
 (t/deftest submit-cancel-interrupts-running-task
   (let [executor    (px/single-executor)
@@ -256,59 +267,218 @@
         (deliver release true)
         (px/shutdown-now executor)))))
 
-(t/deftest submit-cancel-cannot-replace-finished-task-before-publication
-  (let [executor  (px/single-executor)
-        ready     (promise)
-        release   (promise)
-        publish   @#'px/publish-task-result]
-    (try
-      (with-redefs-fn {#'px/publish-task-result
-                       (fn [task result]
-                         (deliver ready true)
-                         (deref release 5000 ::timeout)
-                         (publish task result))}
-        (fn []
-          (let [result (px/submit executor (constantly :finished))]
-            (t/is (true? (deref ready 5000 ::timeout)))
-            (t/is (p/pending? result))
-            (t/is (false? (.cancel ^CompletableFuture result true)))
-            (deliver release true)
-            (t/is (= :finished (p/await result 5000 ::timeout)))
-            (t/is (false? (.cancel ^CompletableFuture result true))))))
-      (finally
-        (deliver release true)
-        (px/shutdown-now executor)))))
-
-(t/deftest submit-cancel-does-not-interrupt-externally-resolved-result
-  (let [executor (px/single-executor)
-        started  (promise)
+(t/deftest submit-cancel-preserves-interrupt-failure-if-a-callback-fails
+  (let [started  (promise)
         release  (promise)
-        exited   (promise)]
+        called   (promise)
+        deny     (atom true)
+        failure  (SecurityException. "cannot interrupt worker")
+        executor (px/single-executor
+                  :factory (thread-factory-with-interrupt
+                            (fn []
+                              (when (compare-and-set! deny true false)
+                                (throw failure)))))]
     (try
       (let [result (px/submit executor
                               (fn []
                                 (deliver started true)
-                                (try
-                                  (deref release 5000 ::timeout)
-                                  (deliver exited :normal)
-                                  (catch InterruptedException _
-                                    (deliver exited :interrupted)))))]
-        (t/is (true? (deref started 5000 ::timeout)))
-        (p/resolve result :external)
-        (t/is (false? (.cancel ^CompletableFuture result true)))
-        (deliver release true)
-        (t/is (= :normal (deref exited 5000 ::timeout)))
-        (t/is (= :external @result)))
+                                (deref release 5000 ::timeout)))]
+        (when (t/is (true? (deref started 5000 ::timeout)))
+          (.handle ^CompletableFuture result
+                   (pu/->Function2
+                    (fn [_ cause]
+                      (deliver called (instance? CancellationException cause))
+                      (throw (unprintable-failure)))))
+          (let [thrown (try
+                         (p/cancel result)
+                         nil
+                         (catch Throwable cause
+                           cause))]
+            (t/is (true? (deref called 5000 ::timeout)))
+            (t/is (identical? failure thrown))
+            (t/is (p/cancelled? result)))))
       (finally
+        (deliver release true)
+        (px/shutdown-now executor)))))
+
+(t/deftest submit-cancel-cannot-replace-finished-task-before-publication
+  (doseq [failure [nil (ex-info "task failure" {})]]
+    (let [executor  (px/single-executor)
+          ready     (promise)
+          release   (promise)
+          publish   @#'px/publish-task-result]
+      (try
+        (with-redefs-fn {#'px/publish-task-result
+                         (fn [task result]
+                           (deliver ready true)
+                           (deref release 5000 ::timeout)
+                           (publish task result))}
+          (fn []
+            (let [result (px/submit executor
+                                    (fn []
+                                      (if failure
+                                        (throw failure)
+                                        :finished)))]
+              (t/is (true? (deref ready 5000 ::timeout)))
+              (t/is (p/pending? result))
+              (t/is (false? (.cancel ^CompletableFuture result true)))
+              (deliver release true)
+              (let [outcome (p/await result 5000 ::timeout)]
+                (if failure
+                  (t/is (identical? failure (pu/unwrap-exception outcome)))
+                  (t/is (= :finished outcome))))
+              (t/is (false? (.cancel ^CompletableFuture result true))))))
+        (finally
+          (deliver release true)
+          (px/shutdown-now executor))))))
+
+(t/deftest submit-cancel-does-not-interrupt-externally-completed-result
+  (doseq [failure [nil (ex-info "external failure" {})]]
+    (let [executor (px/single-executor)
+          started  (promise)
+          release  (promise)
+          exited   (promise)
+          value    (Object.)]
+      (try
+        (let [result (px/submit executor
+                                (fn []
+                                  (deliver started true)
+                                  (try
+                                    (deref release 5000 ::timeout)
+                                    (deliver exited :normal)
+                                    (catch InterruptedException _
+                                      (deliver exited :interrupted)))))]
+          (t/is (true? (deref started 5000 ::timeout)))
+          (if failure
+            (p/reject result failure)
+            (p/resolve result value))
+          (t/is (false? (.cancel ^CompletableFuture result true)))
+          (deliver release true)
+          (t/is (= :normal (deref exited 5000 ::timeout)))
+          (let [outcome (p/await result 5000 ::timeout)]
+            (if failure
+              (t/is (identical? failure (pu/unwrap-exception outcome)))
+              (t/is (identical? value outcome)))))
+        (finally
+          (deliver release true)
+          (px/shutdown-now executor))))))
+
+(t/deftest submit-cancel-cannot-overwrite-concurrent-external-completion
+  (let [started     (promise)
+        release     (promise)
+        interrupt   (promise)
+        continue    (promise)
+        value       (Object.)
+        executor    (px/single-executor
+                     :factory (thread-factory-with-interrupt
+                               (fn []
+                                 (deliver interrupt true)
+                                 (deref continue 5000 ::timeout))))]
+    (try
+      (let [result (px/submit executor
+                              (fn []
+                                (deliver started true)
+                                (deref release 5000 ::timeout)))]
+        (t/is (true? (deref started 5000 ::timeout)))
+        (let [canceller (future (.cancel ^CompletableFuture result true))]
+          (t/is (true? (deref interrupt 5000 ::timeout)))
+          (t/is (p/pending? result))
+          (p/resolve result value)
+          (deliver continue true)
+          (t/is (false? (deref canceller 5000 ::timeout)))
+          (t/is (identical? value (p/await result 5000 ::timeout)))))
+      (finally
+        (deliver continue true)
+        (deliver release true)
+        (px/shutdown-now executor)))))
+
+(t/deftest submit-clears-private-task-link-after-worker-or-cancellation
+  (doseq [cancel? [false true]]
+    (let [executor (px/single-executor)
+          started  (promise)
+          release  (promise)
+          link     (promise)
+          factory  @#'px/task-promise]
+      (try
+        (with-redefs-fn {#'px/task-promise
+                         (fn [task-ref]
+                           (deliver link task-ref)
+                           (factory task-ref))}
+          (fn []
+            (let [result (px/submit executor
+                                    (fn []
+                                      (deliver started true)
+                                      (deref release 5000 ::timeout)
+                                      :discarded))
+                  task-ref (deref link 5000 ::timeout)]
+              (t/is (true? (deref started 5000 ::timeout)))
+              (when (t/is (instance? AtomicReference task-ref))
+                (t/is (some? (.get ^AtomicReference task-ref)))
+                (if cancel?
+                  (do
+                    (t/is (true? (.cancel ^CompletableFuture result false)))
+                    (t/is (p/cancelled? result)))
+                  (do
+                    (p/resolve result :external)
+                    (deliver release true)
+                    ;; Wait for the worker Runnable, not just for the handler.
+                    (t/is (nil? (p/await (px/run executor (constantly nil)) 5000 ::timeout)))
+                    (t/is (= :external (p/await result 5000 ::timeout)))))
+                (t/is (nil? (.get ^AtomicReference task-ref)))))))
+        (finally
+          (deliver release true)
+          (px/shutdown-now executor))))))
+
+(t/deftest submit-cancel-can-publish-after-worker-exits
+  (let [started    (promise)
+        release    (promise)
+        publishing (promise)
+        continue   (promise)
+        interrupts (atom 0)
+        executor   (px/single-executor
+                    :factory (thread-factory-with-interrupt
+                              (fn [] (swap! interrupts inc))))
+        publish    @#'px/publish-task-cancellation]
+    (try
+      (with-redefs-fn {#'px/publish-task-cancellation
+                       (fn [task-ref result]
+                         (when (deliver publishing true)
+                           (deref continue 5000 ::timeout))
+                         (publish task-ref result))}
+        (fn []
+          (let [result (px/submit executor
+                                  (fn []
+                                    (deliver started true)
+                                    (try
+                                      (deref release 5000 ::timeout)
+                                      (catch InterruptedException _
+                                        (deref release 5000 ::timeout)))))]
+            (t/is (true? (deref started 5000 ::timeout)))
+            (let [canceller (future (.cancel ^CompletableFuture result true))]
+              (t/is (true? (deref publishing 5000 ::timeout)))
+              (deliver release true)
+              (t/is (nil? (p/await (px/run executor (constantly nil)) 5000 ::timeout)))
+              (t/is (p/pending? result))
+              (t/is (true? (.cancel ^CompletableFuture result true)))
+              (t/is (p/cancelled? result))
+              (t/is (= 1 @interrupts))
+              (deliver continue true)
+              (t/is (true? (deref canceller 5000 ::timeout)))))))
+      (finally
+        (deliver continue true)
         (deliver release true)
         (px/shutdown-now executor)))))
 
 (t/deftest submit-preserves-values-without-flattening-promises
   (let [inner  (p/resolved :nested)
-        result (px/submit :current-thread (constantly inner))]
-    (t/is (identical? inner @result))
-    (t/is (nil? @(px/submit (constantly nil))))
-    (t/is (= :nested (p/await (p/mcat identity result) 5000 ::timeout)))))
+        result (px/submit :current-thread (constantly inner))
+        value  (ex-info "returned as a value" {})
+        other  (px/submit :current-thread (constantly value))]
+    (t/is (identical? inner (p/await result 5000 ::timeout)))
+    (t/is (nil? (p/await (px/submit (constantly nil)) 5000 ::timeout)))
+    (t/is (= :nested (p/await (p/mcat identity result) 5000 ::timeout)))
+    (t/is (identical? value (p/await other 5000 ::timeout)))
+    (t/is (p/resolved? other))))
 
 (t/deftest submit-with-default-executor-conveys-bindings
   (let [result (binding [*context* :captured]
@@ -341,6 +511,37 @@
             (do
               (t/is (identical? cause (ex-cause joined)))
               (t/is (identical? cause (ex-cause caught))))))))))
+
+(t/deftest submit-publishes-unprintable-completion-exception-by-identity
+  (let [inner  (ex-info "inner cause" {})
+        cause  (proxy [CompletionException] [^Throwable inner]
+                 (toString []
+                   (throw (IllegalStateException. "cannot format failure"))))
+        result (px/submit :current-thread #(throw cause))]
+    (when (t/is (true? (p/rejected? result)))
+      (let [joined (try
+                     (.join ^CompletableFuture result)
+                     nil
+                     (catch CompletionException error
+                       error))
+            caught (try
+                     (.get ^CompletableFuture result)
+                     nil
+                     (catch ExecutionException error
+                       error))]
+        (t/is (true? (identical? cause joined)))
+        (t/is (identical? inner (ex-cause caught)))))))
+
+(t/deftest submit-publishes-unprintable-handler-failure
+  (let [cause  (unprintable-failure)
+        result (px/submit :current-thread #(throw cause))]
+    (when (t/is (true? (p/rejected? result)))
+      (let [joined (try
+                     (.join ^CompletableFuture result)
+                     nil
+                     (catch CompletionException error
+                       error))]
+        (t/is (true? (identical? cause (ex-cause joined))))))))
 
 (t/deftest submit-preserves-executor-rejection-contract
   (let [cause    (RejectedExecutionException. "rejected")

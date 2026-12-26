@@ -41,6 +41,7 @@
       java.util.concurrent.TimeUnit
       java.util.concurrent.TimeoutException
       java.util.concurrent.atomic.AtomicLong
+      #?@(:bb [] :clj [java.util.concurrent.atomic.AtomicReference])
       java.util.function.Supplier)))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -665,32 +666,72 @@
 #?(:bb nil
    :clj
    (do
+     (defn- clear-completed-task
+       [^AtomicReference task-ref ^CompletableFuture result]
+       (when (.isDone result)
+         (.set task-ref nil)))
+
+     (defn- publish-task-cancellation
+       [task-ref ^CompletableFuture result]
+       (try
+         (.completeExceptionally result (CancellationException.))
+         (finally
+           (clear-completed-task task-ref result))))
+
+     (defn- cancel-task
+       [^FutureTask task interrupt? task-ref result]
+       (let [failure
+             (try
+               (.cancel task interrupt?)
+               nil
+               (catch Throwable cause
+                 cause))]
+         (try
+           ;; FutureTask remains cancelled even if interrupt throws.
+           (when (.isCancelled task)
+             (publish-task-cancellation task-ref result))
+           (finally
+             ;; A completion callback must not hide an interrupt failure.
+             (when failure
+               (throw failure))))))
+
      (defn- task-promise
-       [task]
+       [^AtomicReference task-ref]
        (proxy [CompletableFuture] []
          (cancel [interrupt?]
            (when-not (.isDone ^CompletableFuture this)
-             (try
-               (.cancel ^FutureTask task interrupt?)
-               (finally
-                 ;; The task remains cancelled even if interrupt throws.
-                 (when (.isCancelled ^FutureTask task)
-                   (.completeExceptionally ^CompletableFuture this (CancellationException.))))))
+             (when-let [task (.get task-ref)]
+               (cancel-task task interrupt? task-ref this)))
            (.isCancelled ^CompletableFuture this))))
 
-     (defn- publish-task-result
-       [task result]
+     (defn- task-outcome
+       [f]
+       ;; Carry failures as values so FutureTask.get does not format the cause.
        (try
-         (.complete ^CompletableFuture result (.get ^FutureTask task))
-         (catch CancellationException _
-           ;; The caller publishes cancellation, not the worker.
-           nil)
-         (catch ExecutionException wrapped
-           (let [cause (.getCause wrapped)
-                 error (if (instance? CompletionException cause)
-                         cause
-                         (CompletionException. ^Throwable cause))]
-             (.completeExceptionally ^CompletableFuture result error)))))))
+         [true (f)]
+         (catch Throwable cause
+           [false cause])))
+
+     (defn- task-completion-exception
+       [^Throwable cause]
+       (if (instance? CompletionException cause)
+         cause
+         (try
+           (CompletionException. cause)
+           (catch Throwable _
+             (CompletionException. (.getName (class cause)) cause)))))
+
+     (defn- publish-task-result
+       [^FutureTask task ^CompletableFuture result]
+       (when-let [[success? value]
+                  (try
+                    (.get task)
+                    (catch CancellationException _
+                      ;; The caller publishes cancellation, not the worker.
+                      nil))]
+         (if success?
+           (.complete result value)
+           (.completeExceptionally result (task-completion-exception value)))))))
 
 #?(:clj
    (extend-type Executor
@@ -704,17 +745,21 @@
      (-submit! [this f]
        #?(:bb (CompletableFuture/supplyAsync ^Supplier (pu/->Supplier f) ^Executor this)
           :clj
-          (let [task   (FutureTask. ^Callable (pu/->Callable f))
-                result (task-promise task)]
+          (let [task     (FutureTask. ^Callable (pu/->Callable #(task-outcome f)))
+                task-ref (AtomicReference. task)
+                result   (task-promise task-ref)]
             ;; Like supplyAsync, runAsync applies the JDK's executor selection.
             (CompletableFuture/runAsync
              ^Runnable
              (fn []
-               (if (.isDone ^CompletableFuture result)
-                 (.cancel task false)
-                 (do
-                   (.run task)
-                   (publish-task-result task result))))
+               (try
+                 (if (.isDone ^CompletableFuture result)
+                   (.cancel task false)
+                   (do
+                     (.run task)
+                     (publish-task-result task result)))
+                 (finally
+                   (clear-completed-task task-ref result))))
              ^Executor this)
             result)))
 
