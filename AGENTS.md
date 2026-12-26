@@ -10,7 +10,7 @@
 - Babashka tests: `bb test:bb` runs `core-test`, `exec-csp-test`, `exec-csp-buffers-test`, and `babashka-exec-test` (see `.bb/test_runner.clj`).
 - REPL: `./scripts/repl` (sets `JAVA_OPTS` incl. `--enable-preview` for virtual threads, then `clojure -M:dev:repl`).
 - Jar build: `clojure -T:build jar` (tools.build via the `:build` alias → `build.clj`; Maven version is `<VERSION>-<git rev count>`; `clojure -T:build clojars` publishes to Clojars via `mvn` — do not run casually, it needs Maven plus Clojars credentials).
-- Release (tests + Clojars publish + git tag + README refresh in one go): `./scripts/release.sh [--dry-run] [--push] [--docs] [VERSION]` — same flow as `../datoteka/scripts/release.sh`; `VERSION` is the canonical version file, it requires a clean tree on `master`, a `## Version X.Y.Z` entry in `CHANGELOG.md`, Maven, and `~/.m2/settings.xml` (server id `clojars`); nothing is pushed unless `--push` is given, and `--docs` additionally publishes the codox docs to `gh-pages` (needs `ghp-import`); its JVM test gate occasionally flakes on the bulkhead timing test under load — rerun rather than debug.
+- Release (tests + Clojars publish + git tag + README refresh in one go): `./scripts/release.sh [--dry-run] [--push] [--docs] [VERSION]` — same flow as `../datoteka/scripts/release.sh`; `VERSION` is the canonical version file, it requires a clean tree on `master`, a `## Version X.Y.Z` entry in `CHANGELOG.md`, Maven, and `~/.m2/settings.xml` (server id `clojars`); nothing is pushed unless `--push` is given, and `--docs` additionally publishes the codox docs to `gh-pages` (needs `ghp-import`).
 - There is no lint, formatter, or typecheck script/alias configured in this repo; do not invent one.
 
 ## Layout and platform split

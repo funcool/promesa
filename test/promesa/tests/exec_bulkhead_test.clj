@@ -22,12 +22,6 @@
   (let [p1 (System/nanoTime)]
     #(- (System/nanoTime) p1)))
 
-(defn waiting-fn
-  ([] (waiting-fn 200))
-  ([ms] #(do
-           (px/sleep ms)
-           (rand-int 100))))
-
 (defn await-idle
   [instance permits]
   (let [^java.util.concurrent.Semaphore semaphore (:semaphore instance)
@@ -44,6 +38,16 @@
           (>= (System/nanoTime) deadline) stats
           :else (do (Thread/yield) (recur)))))))
 
+(defn- await-queue-size
+  [instance expected]
+  (let [deadline (+ (System/nanoTime)
+                    (.toNanos java.util.concurrent.TimeUnit/SECONDS 5))]
+    (loop []
+      (let [size (:queue (pbh/get-stats instance))]
+        (if (or (= expected size) (>= (System/nanoTime) deadline))
+          size
+          (do (Thread/yield) (recur)))))))
+
 ;; (t/deftest basic-operations-submit
 ;;   (let [instance (pbh/create {:permits 1 :type :executor})]
 ;;     (let [res (px/submit instance (timing-fn))]
@@ -51,61 +55,63 @@
 ;;       (t/is (< @res 10000000)))))
 
 (t/deftest operations-with-executor-bulkhead
-  (let [instance (pbh/create {:permits 1 :queue 2 :type :executor})
-        res1     (px/submit instance (waiting-fn 1000))
-        res2     (px/submit instance (waiting-fn 200))
-        res3     (px/submit instance (waiting-fn 200))
-        ]
-    (t/is (p/promise? res1))
-    (t/is (p/promise? res2))
-    (t/is (p/promise? res3))
-
-    (t/is (p/pending? res1))
-    (t/is (p/pending? res2))
-    (t/is (p/rejected? res3))
-
-    (t/is (pos? (deref res1 2000 -1)))
-    (t/is (pos? (deref res2 2000 -1)))
-
-    (let [cause (pu/try! @res3)
-          cause (pu/unwrap-exception cause)
-          data  (ex-data cause)]
-      (t/is (= :bulkhead-error (:type data)))
-      (t/is (= :capacity-limit-reached (:code data))))))
+  (let [instance (pbh/create {:permits 1 :queue 1 :type :executor})
+        started  (promise)
+        release  (promise)]
+    (try
+      (let [res1 (px/submit instance
+                            (fn []
+                              (deliver started true)
+                              (deref release 5000 ::timeout)))]
+        (when (t/is (true? (deref started 5000 ::timeout)))
+          (let [res2 (px/submit instance (constantly :second))
+                res3 (px/submit instance (constantly :unexpected))]
+            (doseq [result [res1 res2 res3]]
+              (t/is (p/promise? result)))
+            (t/is (p/pending? res1))
+            (t/is (p/pending? res2))
+            (t/is (p/rejected? res3))
+            (let [cause (pu/unwrap-exception (p/await res3 5000 ::timeout))
+                  data  (ex-data cause)]
+              (t/is (= :bulkhead-error (:type data)))
+              (t/is (= :capacity-limit-reached (:code data))))
+            (deliver release :first)
+            (t/is (= :first (deref res1 5000 ::timeout)))
+            (t/is (= :second (deref res2 5000 ::timeout))))))
+      (finally
+        (deliver release :cleanup)))))
 
 (t/deftest operations-with-semaphore-bulkhead
   (let [instance (pbh/create {:permits 1 :queue 1 :type :semaphore})
-        res1     (px/with-dispatch :thread
-                   (p/await (px/submit instance (waiting-fn 2000))))
-        _        (px/sleep 200)
-        res2     (px/with-dispatch :thread
-                   (p/await (px/submit instance (waiting-fn 2000))))
-        _        (px/sleep 200)
-        res3     (px/with-dispatch :thread
-                   (p/await (px/submit instance (-> (waiting-fn 200)
-                                                    (with-meta {:name "res3"})))))
-        ]
-
-    (t/is (p/promise? res1))
-    (t/is (p/promise? res2))
-    (t/is (p/promise? res3))
-
-    (t/is (p/pending? res1))
-    (t/is (p/pending? res2))
-
-    (p/await res3)
-
-    (t/is (p/rejected? res3))
-    (t/is (pos? (deref res1 2200 -1)))
-    (t/is (pos? (deref res2 2200 -1)))
-
-    (t/is (thrown? java.util.concurrent.ExecutionException (deref res3)))
-
-    (let [cause (p/extract res3)
-          cause (pu/unwrap-exception cause)
-          data  (ex-data cause)]
-      (t/is (= :bulkhead-error (:type data)))
-      (t/is (= :capacity-limit-reached (:code data))))))
+        started  (promise)
+        release  (promise)]
+    (try
+      (let [res1 (px/with-dispatch :thread
+                   (px/submit instance
+                              (fn []
+                                (deliver started true)
+                                (deref release 5000 ::timeout))))]
+        (when (t/is (true? (deref started 5000 ::timeout)))
+          (let [res2 (px/with-dispatch :thread
+                       (px/submit instance (constantly :second)))]
+            ;; The semaphore bulkhead reports both the active task and the waiter.
+            (when (t/is (= 2 (await-queue-size instance 2)))
+              (let [res3  (px/with-dispatch :thread
+                            (px/submit instance (constantly :unexpected)))
+                    cause (pu/unwrap-exception (p/await res3 5000 ::timeout))
+                    data  (ex-data cause)]
+                (doseq [result [res1 res2 res3]]
+                  (t/is (p/promise? result)))
+                (t/is (p/pending? res1))
+                (t/is (p/pending? res2))
+                (t/is (p/rejected? res3))
+                (t/is (= :bulkhead-error (:type data)))
+                (t/is (= :capacity-limit-reached (:code data)))
+                (deliver release :first)
+                (t/is (= :first (deref res1 5000 ::timeout)))
+                (t/is (= :second (deref res2 5000 ::timeout))))))))
+      (finally
+        (deliver release :cleanup)))))
 
 (t/deftest bulkhead-with-invoke-1
   (let [instance (pbh/create {:permits 1 :queue 1 :type :semaphore})
