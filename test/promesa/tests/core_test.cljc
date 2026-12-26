@@ -13,6 +13,19 @@
 
 ;; --- Core Interface Tests
 
+(t/deftest abort-rejects-an-unsupported-resource-without-cancelling-it
+  (let [result (p/deferred)]
+    (t/is (thrown-with-msg? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+                            #?(:clj #"does not support interruptive cancellation"
+                               :cljs #"No protocol method.*IAbortable")
+                            (p/abort result)))
+    (t/is (p/pending? result))))
+
+(t/deftest abort-without-a-protocol-implementation
+  (t/is (thrown-with-msg? #?(:clj IllegalArgumentException :cljs js/Error)
+                          #"IAbortable"
+                          (p/abort :unsupported))))
+
 (t/deftest predicates
   (t/is (string? (pr-str (p/promise nil))))
   (t/is (false? (p/promise? {})))

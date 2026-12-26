@@ -511,9 +511,18 @@
 ;; Cancellation
 
 (defn cancel
-  "Cancel, a cancellable resource"
+  "Cancel a resource without requesting interruption of its running task.
+  Returns the resource."
   [resource]
   (pt/-cancel! resource)
+  resource)
+
+(defn abort
+  "Cancel a resource and request interruption of its running task.
+  Returns the resource without waiting for the task to exit.
+  Throws if the resource does not support interruptive cancellation."
+  [resource]
+  (pt/-abort resource)
   resource)
 
 (defn cancelled?

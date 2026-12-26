@@ -41,9 +41,13 @@
   (-promise [it] "Create a promise instance from other types"))
 
 (defprotocol ICancellable
-  "A cancellation abstraction."
+  "Cancellation without requesting interruption of the running task."
   (-cancel! [it])
   (-cancelled? [it]))
+
+(defprotocol IAbortable
+  "Cancellation that requests interruption of the running task."
+  (-abort [it]))
 
 (defprotocol ICompletable
   (-resolve! [it v] "Deliver a value to empty promise.")

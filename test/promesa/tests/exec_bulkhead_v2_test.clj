@@ -166,25 +166,38 @@
         (finally (deliver finish :cleanup))))))
 
 (deftest running-cancellation-does-not-return-permits-early
-  (let [started     (promise)
-        interrupted (promise)
-        finish      (CountDownLatch. 1)]
-    (with-open [dispatcher (bh/create :queue 0)]
-      (try
-        (let [active (px/run dispatcher
-                             (fn []
-                               (deliver started true)
-                               (try
-                                 (.await finish)
-                                 (catch InterruptedException _
-                                   (deliver interrupted true)
-                                   (.await finish)))))]
-          (is (= true (deref started 5000 ::timeout)))
-          (is (p/cancel active))
-          (is (= true (deref interrupted 5000 ::timeout)))
-          (is (thrown-with-msg? ExecutionException #"capacity"
-                                (result (px/run dispatcher #(throw (AssertionError.)))))))
-        (finally (.countDown finish))))))
+  (doseq [[stop interrupt?] [[p/cancel false] [p/abort true]]]
+    (let [started     (promise)
+          interrupted (promise)
+          outcome     (promise)
+          finish      (CountDownLatch. 1)]
+      (with-open [dispatcher (bh/create :queue 0)]
+        (try
+          (let [active (px/run dispatcher
+                               (fn []
+                                 (deliver started true)
+                                 (deliver outcome
+                                          (try
+                                            (if (.await finish 5 TimeUnit/SECONDS)
+                                              (if (.isInterrupted (Thread/currentThread))
+                                                :interrupted
+                                                :finished)
+                                              ::timeout)
+                                            (catch InterruptedException _
+                                              (deliver interrupted true)
+                                              (.await finish 5 TimeUnit/SECONDS)
+                                              :interrupted)))))]
+            (is (= true (deref started 5000 ::timeout)))
+            (is (identical? active (stop active)))
+            (is (p/cancelled? active))
+            (when interrupt?
+              (is (= true (deref interrupted 5000 ::timeout))))
+            (is (thrown-with-msg? ExecutionException #"capacity"
+                                  (result (px/run dispatcher #(throw (AssertionError.))))))
+            (.countDown finish)
+            (is (= (if interrupt? :interrupted :finished)
+                   (deref outcome 5000 ::timeout))))
+          (finally (.countDown finish)))))))
 
 (deftest interrupting-invoke-cancels-the-worker
   (let [running (promise)

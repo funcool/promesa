@@ -328,17 +328,27 @@
    (extend-type Future
      pt/ICancellable
      (-cancel! [it]
-       (.cancel it true))
+       (.cancel it false))
      (-cancelled? [it]
-       (.isCancelled it))))
+       (.isCancelled it))
+
+     pt/IAbortable
+     (-abort [it]
+       (.cancel it true))))
 
 #?(:clj
    (extend-type CompletableFuture
      pt/ICancellable
      (-cancel! [it]
-       (.cancel it true))
+       (.cancel it false))
      (-cancelled? [it]
        (.isCancelled it))
+
+     pt/IAbortable
+     (-abort [it]
+       ;; Do not inherit Future's implementation: CompletableFuture ignores the interrupt flag.
+       (throw (ex-info "Resource does not support interruptive cancellation"
+                       {:resource-type (type it)})))
 
      pt/ICompletable
      (-resolve! [f v] (.complete f v))

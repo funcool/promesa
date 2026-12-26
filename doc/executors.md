@@ -48,9 +48,9 @@ used (bound on the `promesa.exec/*default-executor*` dynamic var).
 
 `promesa.exec/exec` dispatches a task without a completion promise. If submission or an inline task throws synchronously, `exec` returns a rejected promise. Otherwise its return value depends on the executor; the built-in JVM executors return `nil`, while the ClojureScript microtask executor may return `undefined`. A later task failure follows the executor and runtime's error handling, such as an uncaught exception or an unhandled native promise rejection, and is not reported through the return value. Use `run` when completion or task failure must be observed.
 
-### Cancelling a submitted task
+### Cancelling and aborting tasks
 
-On Clojure/JVM with a Java `Executor`, `p/cancel` on the original `px/submit` promise prevents the function from running if cancellation wins before it starts. If the function is already running, cancellation requests an interruption. This also applies to `promesa.core/thread-call` when it uses a Java executor.
+`p/cancel` cancels a resource without requesting interruption of its running task. For submissions through the Java `Executor` adapter on Clojure/JVM, cancelling the original `px/submit` promise prevents the function from running if cancellation wins before it starts. Once the function has started, `p/cancel` leaves it running. Use `p/abort` instead to cancel and request interruption in one operation. This also applies to `promesa.core/thread-call` when it uses the same adapter.
 
 ```clojure
 (require '[promesa.core :as p]
@@ -68,16 +68,16 @@ On Clojure/JVM with a Java `Executor`, `p/cancel` on the original `px/submit` pr
                                 (catch InterruptedException _
                                   (deliver interrupted true)))))]
       (deref started 2000 false)
-      (p/cancel result)
+      (p/abort result)
       [(p/cancelled? result) (deref interrupted 2000 false)])
     (finally
       (px/shutdown-now executor))))
 ;; => [true true]
 ```
 
-Cancellation does not wait for the function to exit or undo its effects. If Java throws when requesting interruption, `p/cancel` propagates that exception; the promise can already be cancelled. Cancelling a promise derived from the submission does not request interruption of the original task.
+Neither operation waits for the function to exit or undoes its effects. If `p/cancel` already won, a later `p/abort` does not upgrade the cancellation to an interruption. If Java throws when requesting interruption, `p/abort` propagates that exception; the promise can already be cancelled.
 
-On a Java executor, cancelling a `px/run` promise can still skip work that has not started, but does not interrupt a running function. The change to `px/submit` does not apply to ClojureScript or Babashka. An executor with its own `IExecutor` implementation defines its own cancellation behavior.
+On the JVM, `p/cancel` passes `false` to `Future.cancel`; previous versions passed `true` by mistake. For Java `Future` instances other than plain `CompletableFuture` promises, `p/abort` passes `true` to `Future.cancel`. Whether the task can be interrupted depends on the implementation. For a promise that does not support `p/abort`, calling it throws without cancelling the promise. This includes promises derived from a submitted task, the promises returned by the standard `px/run` and `px/schedule` adapters, and Promesa's built-in promises in ClojureScript and Babashka.
 
 
 ## Delayed Tasks
@@ -96,7 +96,7 @@ This example shows you how you can schedule a function call to be
 executed 1 second in the future. It works the same way for both
 Clojure and ClojureScript.
 
-The tasks can be cancelled using its return value:
+Use the returned promise to cancel the scheduled task. `p/cancel` can prevent a pending task from running; it does not interrupt a function that is already running.
 
 ```clojure
 (def task (exec/schedule 1000 #(do-stuff)))

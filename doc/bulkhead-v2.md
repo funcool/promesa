@@ -45,7 +45,7 @@ The controller returns capacity before publishing a normal result or failure. A 
 
 ## Cancellation and timeouts
 
-`p/cancel` on a `px/submit` or `px/run` result requests cancellation. A task cancelled before it starts will not run, and its control thread wakes if it is waiting for a permit. Cancelling a running task requests interruption but does not release the permit or admission slot until the body exits. Cancellation can lose to a body that has already returned, even if its result is not yet published.
+`p/cancel` cancels a `px/submit` or `px/run` result without interrupting the task body. Use `p/abort` to also request interruption of a running body. A task cancelled before it starts will not run, and its control thread wakes if it is waiting for a permit. Neither operation releases the permit or admission slot of a running task before its body exits. Cancellation can lose to a body that has already returned, even if its result is not yet published.
 
 `px/invoke` waits for the result, optionally with a timeout in milliseconds or a `Duration`. The wait includes time still spent waiting for a permit or for executor dispatch after admission. A timeout or interruption of the waiting caller requests cancellation; it does not guarantee that an already running function has stopped.
 

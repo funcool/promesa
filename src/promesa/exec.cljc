@@ -410,9 +410,9 @@
   "Submit `f` to an executor and return a promise of its value. A synchronous
   submission failure rejects the promise.
 
-  On Clojure/JVM with a Java Executor (not Babashka), cancelling the original
-  promise with `promesa.core/cancel` requests interruption of a running task.
-  Cancellation does not wait for the task to exit."
+  `promesa.core/cancel` does not interrupt a running task. On Clojure/JVM,
+  use `promesa.core/abort` on the original promise from the Java Executor
+  adapter to request interruption. Neither operation waits for the task to exit."
   ([f]
    (try
      (let [f (wrap-bindings f)]
@@ -697,7 +697,9 @@
 
      (defn- task-promise
        [^AtomicReference task-ref]
-       (proxy [CompletableFuture] []
+       (proxy [CompletableFuture promesa.protocols.IAbortable] []
+         (_abort []
+           (.cancel ^CompletableFuture this true))
          (cancel [interrupt?]
            (when-not (.isDone ^CompletableFuture this)
              (when-let [task (.get task-ref)]
@@ -821,7 +823,7 @@
          (pt/-hmap df
                    (fn [_ cause]
                      (when (instance? CancellationException cause)
-                       (.cancel ^Future sf true))))
+                       (.cancel ^Future sf false))))
          df))))
 
 (defmacro with-dispatch

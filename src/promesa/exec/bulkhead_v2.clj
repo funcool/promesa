@@ -75,7 +75,9 @@
 
 (defn- task-promise
   [^FutureTask task wake-controller]
-  (proxy [CompletableFuture] []
+  (proxy [CompletableFuture promesa.protocols.IAbortable] []
+    (_abort []
+      (.cancel ^CompletableFuture this true))
     (cancel [interrupt?]
       (if (or (.cancel task interrupt?) (.isCancelled task))
         (do

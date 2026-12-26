@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- On Clojure/JVM with a Java `Executor`, cancelling the original promise from `px/submit` prevents a queued task from starting if cancellation wins, or requests interruption if the task is running. This also applies to `promesa.core/thread-call` on a Java executor. Cancellation does not wait for the task to exit.
+- **Breaking change (JVM):** `promesa.core/cancel` no longer requests interruption of a running task. Previous versions passed `true` to `Future.cancel` by mistake, including when cancelling a scheduled callback. Use `promesa.core/abort` to cancel and request interruption on supported resources: Java futures that accept interruption, original promises from the Java `Executor` adapter for `px/submit` (including `promesa.core/thread-call`), and `promesa.exec.bulkhead-v2` task promises. Neither operation waits for the task to exit.
 - Add `:fail-in-order true` to `promesa.core/all`. It reports the first failure in input order without waiting for later inputs. It cannot be combined with `:fail-fast true`, and it does not cancel other inputs.
 
 ## Version 12.2.0
