@@ -952,22 +952,20 @@
 
 #?(:clj
    (defn interrupted?
-     "Check if the thread has the interrupted flag set.
-
-  There are two special cases:
-
-  Using the `:current` keyword as argument will check the interrupted
-  flag on the current thread.
-
-  Using the arity 0 (passing no arguments), then the current thread
-  will be checked and **WARNING** the interrupted flag reset to
-  `false`."
+     "Check a thread's interrupt status without clearing it.
+  With no argument or `:current`, check the current thread."
      ([]
-      (Thread/interrupted))
+      (interrupted? :current))
      ([thread]
       (if (= :current thread)
         (.isInterrupted (Thread/currentThread))
         (.isInterrupted ^Thread thread)))))
+
+#?(:clj
+   (defn clear-interrupt
+     "Clear the current thread's interrupt status and return its previous value."
+     []
+     (Thread/interrupted)))
 
 #?(:clj
    (defn get-thread-id

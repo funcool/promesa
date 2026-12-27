@@ -137,6 +137,10 @@ Since v9.0.x there are new factories that uses the JDK>=19 preview API:
 
 ## Helpers
 
+### Thread interrupt status
+
+On the JVM, `px/interrupted?` reads a thread's interrupt status without clearing it. With no argument or `:current`, it checks the current thread. Use `px/clear-interrupt` to clear the current thread's status and get its previous value. Before 12.4.1, calling `px/interrupted?` without an argument also cleared the status; replace those calls with `px/clear-interrupt` if they relied on that effect.
+
 ### `pmap` (experimental)
 
 This is a simplified `clojure.core/pmap` analogous function that allows

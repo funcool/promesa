@@ -1,5 +1,9 @@
 # Changelog #
 
+## Version 12.4.1
+
+- On the JVM, `px/interrupted?` no longer clears the current thread's interrupt status when called without arguments. Use `px/clear-interrupt` to clear the status and get its previous value.
+
 ## Version 12.4.0
 
 - Fix CSP `pipeline` termination: wait for processing workers and internal transfer loops before completing, wake pending transfers and release writers waiting on private result channels when a worker fails or the output closes early, without closing the input. Notify `:exh` without waiting for other workers and even if the output already closed; the default handler closes the output with the cause unless it was already closed. Internal loops use their own executor, while `:typ` selects the executor for processing workers.

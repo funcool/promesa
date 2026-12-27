@@ -27,6 +27,28 @@
 
 (def ^:dynamic *my-dyn-var* nil)
 
+(t/deftest interrupted-predicate-preserves-the-thread-interrupt-status
+  (let [observed
+        (try
+          (px/interrupt)
+          [(px/interrupted?)
+           (px/interrupted? :current)
+           (px/interrupted? (px/current-thread))]
+          (finally
+            (Thread/interrupted)))]
+    (t/is (= [true true true] observed))))
+
+(t/deftest clear-interrupt-returns-and-clears-the-current-thread-interrupt-status
+  (let [observed
+        (try
+          (px/interrupt)
+          [(px/clear-interrupt)
+           (px/interrupted?)
+           (px/clear-interrupt)]
+          (finally
+            (Thread/interrupted)))]
+    (t/is (= [true false false] observed))))
+
 (t/deftest exec-fire-and-forget
   (let [called (atom false)
         cause (ex-info "inline" {})
