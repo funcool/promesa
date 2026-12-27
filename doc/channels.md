@@ -40,9 +40,8 @@ The main highlights and differences with [core.async][3] are:
 
 There are also some internal differences that you should know:
 
-- The promesa implementation immediately cancels all pending puts when channel
-  is closed in contrast to core.async that leaves them operative until all puts
-  are succeeded
+- Closing a channel refuses new puts. Readers can still drain buffered values and accept puts that were queued before close. A terminating transducer can refuse queued puts it no longer accepts.
+- A channel transducer completes once, after it finishes accepting queued puts. Readers can drain its completion output before they see end-of-channel or the close cause.
 - The promesa implementation takes less of a granular locking approach than
   core.async, but it should not have any effect on the final performance or
   usability
@@ -97,6 +96,11 @@ For convenience and `core.async` familiarity, there are also `<!` and
 `>!` functions that have the same api as their counterpart `take!` and
 `put!`
 
+Only `nil` signals the end of a normally closed channel. `false` is a valid value. Use `some?` rather than a truthiness check in a consumer loop.
+
+A channel using `once-buffer` returns its first value on every take while open. Closing it clears that value instead of retaining it for a final take.
+
+On the JVM, interrupting a thread that is blocked in `take!`, `put!`, or `alts!` requests cancellation of its operation. A transfer that races with the interruption may still take effect.
 
 #### The go blocks
 
@@ -117,15 +121,14 @@ can fail.
 ;; => :timeout
 ```
 
-But if you need a channel, there are `go-chan` macro. The `go` +
-`loop` macro is also available as `go-loop`.
+Use `go-chan` or `thread-chan` when the caller needs a result channel. The channel closes after publishing the non-`nil` result, closes without a value if the body returns `nil`, or closes with the cause if the body fails. Use `go-loop` to combine `go` and `loop`.
 
 
 #### Multiple Operations
 
 If you want to perform multiple operations on the same or multiple
 channels. In the same line as `clojure.core.async/alts!!`, this
-library exposes the `promesa.exec.csp/alts!` macro that has the same
+library exposes the `promesa.exec.csp/alts!` function that has the same
 API:
 
 ```clojure
@@ -133,7 +136,7 @@ API:
       c2 (sp/chan)]
   (sp/go-loop []
     (let [[v ch] (sp/alts! [c1 c2])]
-      (when v
+      (when (some? v)
         (println "Read" v "from" ch)
         (recur))))
 
@@ -148,9 +151,9 @@ API:
 ;;   Read there from #<promesa.exec.csp.channel.Channel ...>
 ```
 
-For completeness, there are also `alts` function, that returns a
-`CompletableFuture` instead of blocking the current thread.
+Use `alts` for a promise instead of blocking the current thread.
 
+Pass a channel to select a take or `[channel value]` to select a put. Alternatives within the same selection cannot transfer a value to each other.
 
 #### Channel multiplexing
 
@@ -247,6 +250,7 @@ executor on the channel constructor:
 (def ch (sp/chan :exc executor))
 ```
 
+If the executor throws before accepting a callback for an already committed operation, the channel runs the callback on the calling thread instead of leaving the operation pending.
 
 [0]: https://github.com/funcool/promesa/blob/master/doc/csp-walkthrough.clj
 [1]: https://clojure.org/news/2013/06/28/clojure-clore-async-channels

@@ -32,9 +32,177 @@
        (t/is (= {:foo 1} (meta c2)))
        (t/is (not (identical? c1 c2)))
        (sp/offer c1 :a)
-       (sp/offer c1 :b)
-       (t/is (= :a (sp/poll c2)))
-       (t/is (= :b (sp/poll c2))))))
+        (sp/offer c1 :b)
+        (t/is (= :a (sp/poll c2)))
+        (t/is (= :b (sp/poll c2))))))
+
+#?(:bb nil
+   :default
+   (t/deftest metadata-views-share-channel-state
+     (let [ch    (sp/chan)
+           view  (with-meta ch {:name :view})
+           cause (ex-info "channel failed" {})]
+       (try
+         (let [put (sp/put ch :from-original)]
+           (t/is (p/pending? put))
+           (t/is (= :from-original (sp/poll view))))
+         (sp/close view cause)
+         (t/is (sp/closed? ch))
+         (t/is (identical? cause
+                           (try
+                             (sp/poll ch)
+                             (catch #?(:clj Throwable :cljs :default) e e))))
+         (finally
+           (sp/close ch)
+           (sp/close view))))))
+
+#?(:bb nil
+   :clj
+   (t/deftest channel-seq-preserves-false
+     (let [ch (sp/chan :buf 3)]
+       (doseq [v [1 false 2]]
+         (sp/offer ch v))
+       (sp/close ch)
+       (t/is (= [1 false 2] (vec (seq ch)))))))
+
+#?(:clj
+   (t/deftest interrupted-channel-waits-withdraw-unmatched-operations
+     (let [ch (sp/chan)]
+       (try
+         (doseq [[block verify]
+                 [[#(sp/put! ch :abandoned) #(nil? (sp/poll ch))]
+                  [#(sp/>! ch :abandoned) #(nil? (sp/poll ch))]
+                  [#(sp/take! ch) #(false? (sp/offer ch :unclaimed))]
+                  [#(sp/<! ch) #(false? (sp/offer ch :unclaimed))]
+                  [#(sp/alts! [ch]) #(false? (sp/offer ch :unclaimed))]]]
+           (let [result
+                 (p/thread
+                   (.interrupt (Thread/currentThread))
+                   (try
+                     (block)
+                     (catch InterruptedException _ ::interrupted)
+                     (finally (Thread/interrupted))))]
+             (t/is (= ::interrupted (deref result 2000 ::timeout)))
+              (t/is (verify))))
+          (finally
+            (sp/close ch))))))
+
+#?(:clj
+   (t/deftest interrupted-alts-withdraws-put-to-full-buffer
+     (let [ch (sp/chan :buf 1)]
+       (try
+         (t/is (true? (sp/offer ch :buffered)))
+         (let [result
+               (p/thread
+                 ;; alts! registers the put before joining the selection.
+                 (.interrupt (Thread/currentThread))
+                 (try
+                   (sp/alts! [[ch :abandoned]])
+                   (catch InterruptedException _ ::interrupted)
+                   (finally (Thread/interrupted))))]
+           (t/is (= ::interrupted (deref result 2000 ::timeout)))
+           (t/is (= :buffered (sp/poll ch)))
+           (t/is (nil? (sp/poll ch))))
+         (finally
+           (sp/close ch))))))
+
+(t/deftest rejected-callback-dispatch-does-not-lose-channel-operations
+  (let [executor
+        (reify pt/IExecutor
+          (-exec! [_ _]
+            (throw (ex-info "callback dispatch rejected" {}))))
+
+        ch
+        (sp/chan :exc executor)
+
+        buffered
+        (sp/chan :buf 1 :exc executor)]
+    (let [reader (sp/take ch)]
+      (t/is (true? (sp/offer ch :delivered)))
+      (t/is (= :delivered (p/extract reader ::pending))))
+    (let [writer (sp/put ch :delivered)]
+      (t/is (= :delivered (sp/poll ch)))
+      (t/is (true? (p/extract writer ::pending))))
+    (let [reader (sp/take ch)]
+      (sp/close ch)
+      (t/is (nil? (p/extract reader ::pending))))
+    (let [reader (sp/take buffered)]
+      (t/is (true? (sp/offer buffered :delivered)))
+      (t/is (= :delivered (p/extract reader ::pending))))
+    (sp/offer buffered :first)
+    (let [writer (sp/put buffered :second)]
+      (t/is (= :first (sp/poll buffered)))
+      (t/is (true? (p/extract writer ::pending)))
+      (t/is (= :second (sp/poll buffered))))
+    (sp/close buffered)))
+
+#?(:clj
+   (t/deftest thread-result-channels-close-after-success
+     (doseq [[value start]
+             [[nil #(sp/go-chan nil)]
+              [false #(sp/go-chan false)]
+              [nil #(sp/thread-chan nil)]
+              [false #(sp/thread-chan false)]]]
+       (let [ch (start)]
+         (try
+           (when (some? value)
+             (t/is (= value (deref (sp/take ch) 2000 ::timeout))))
+           (t/is (nil? (deref (sp/take ch) 2000 ::timeout)))
+           (t/is (sp/closed? ch))
+           (finally
+             (sp/close ch)))))))
+
+(t/deftest transducer-completes-once-after-close-and-drain
+  (let [xf
+        (fn [rf]
+          (fn
+            ([acc] (rf (rf acc :completed)))
+            ([acc v] (rf acc v))))
+
+        ch
+        (sp/chan :buf 2 :xf xf)]
+    (sp/offer ch :input)
+    (sp/close ch)
+    (t/is (= :input (sp/poll ch)))
+    (t/is (= :completed (sp/poll ch)))
+    (t/is (nil? (sp/poll ch)))))
+
+(t/deftest close-can-deliver-false-from-transducer-completion
+  (let [executor
+        (reify pt/IExecutor (-exec! [_ f] (f)))
+
+        xf
+        (fn [rf]
+          (fn
+            ([acc] (rf (rf acc false)))
+            ([acc v] (rf acc v))))
+
+        ch
+        (sp/chan :buf 1 :xf xf :exc executor)
+
+        reader
+        (sp/take ch)]
+    (sp/close ch)
+    (t/is (false? (p/extract reader ::pending)))
+    (t/is (nil? (sp/poll ch)))))
+
+(t/deftest transducer-completion-failure-is-the-close-cause
+  (let [cause (ex-info "completion failed" {})
+        xf
+        (fn [rf]
+          (fn
+            ([_acc] (throw cause))
+            ([acc v] (rf acc v))))
+
+        ch
+        (sp/chan :buf 1 :xf xf)]
+    (sp/offer ch :input)
+    (sp/close ch)
+    (t/is (= :input (sp/poll ch)))
+    (t/is (identical? cause
+                     (try
+                       (sp/poll ch)
+                       (catch #?(:clj Throwable :cljs :default) e e))))))
 
 (t/deftest chan-with-mapcat-transducer-1
   (let [ch (sp/chan :buf 2 :xf (mapcat identity))]
@@ -155,6 +323,64 @@
                         (t/is (= 2 (count @cancelled)))
                         (done))))
          nil))))
+
+(t/deftest alts-does-not-rendezvous-with-itself
+  (doseq [read-first? [true false]
+          external-reader? [true false]]
+    (let [executor
+          (reify pt/IExecutor (-exec! [_ f] (f)))
+
+          ch
+          (sp/chan :exc executor)
+
+          write
+          [ch :selected]
+
+          ports
+          (if read-first? [ch write] [write ch])
+
+          result
+          (sp/alts ports :priority true)]
+      (try
+        (t/is (p/pending? result))
+        (if external-reader?
+          (t/is (= :selected (sp/poll ch)))
+          (t/is (true? (sp/offer ch :external))))
+        (let [expected (if external-reader? [true ch] [:external ch])]
+          (t/is (= expected (p/extract result ::pending))))
+        (finally
+          (sp/close ch))))))
+
+#?(:clj
+   (t/deftest concurrent-selections-match-on-one-channel
+     (letfn [(gated-write [ch ^java.util.concurrent.CountDownLatch gate]
+               (reify pt/IWriteChannel
+                 (-put [_ val handler]
+                   (.countDown gate)
+                   (when-not (.await gate 2 java.util.concurrent.TimeUnit/SECONDS)
+                     (throw (ex-info "Other selection did not register its read" {})))
+                   (pt/-put ch val handler))))]
+       (loop [remaining 256]
+         (when (pos? remaining)
+           (let [a       (sp/chan)
+                 b       (sp/chan)
+                 gate    (java.util.concurrent.CountDownLatch. 2)
+                 a-write (gated-write a gate)
+                 b-write (gated-write b gate)
+                 left
+                 (p/thread (sp/alts! [a [b-write :left]] :priority true))
+
+                 right
+                 (p/thread (sp/alts! [b [a-write :right]] :priority true))
+
+                 results
+                 [(deref left 2000 ::timeout) (deref right 2000 ::timeout)]]
+             (when (t/is (contains? #{[[true b-write] [:left b]]
+                                      [[:right a] [true a-write]]}
+                                    results))
+               (sp/close a)
+               (sp/close b)
+               (recur (dec remaining)))))))))
 
 (t/deftest alts-priority-with-closed-put
   (let [ready  (sp/chan :buf 1)
@@ -771,7 +997,23 @@
                (t/is (instance? InterruptedException @closed-cause))
                (t/is (identical? @closed-cause
                                  (innermost-cause (p/await rs 2000 ::timeout)))))
-           (t/is (false? @closed-flag)))))))
+            (t/is (false? @closed-flag)))))))
+
+#?(:clj
+   (t/deftest onto-chan-interrupted-copy-does-not-leave-a-pending-put
+     (let [ch (sp/chan)
+           items
+           (lazy-seq
+             (.interrupt (Thread/currentThread))
+             (list :abandoned))]
+       (try
+         (let [copy (sp/onto-chan ch items false)]
+           (t/is (instance? InterruptedException
+                            (innermost-cause (p/await copy 2000 ::timeout))))
+           (t/is (false? (sp/closed? ch)))
+           (t/is (nil? (sp/poll ch))))
+         (finally
+           (sp/close ch))))))
 
 #?(:clj
    (t/deftest pipe-put-interrupted-closes-destination
@@ -876,6 +1118,52 @@
          (t/is (sp/closed? ch))
          (t/is (nil? (sp/poll ch)))
          (t/is (false? (sp/offer ch :too-late)))))))
+
+#?(:clj
+   (t/deftest pipeline-preserves-false-inputs-and-outputs
+     (doseq [[items expected]
+             [[[false :next] [false :next]]
+              [[:to-false :next] [false :next]]]]
+       (let [in  (sp/chan :buf 2)
+             out (sp/chan :buf 2)]
+         (try
+           (doseq [item items]
+             (sp/offer in item))
+           (sp/close in)
+           (sp/pipeline :n 1 :in in :out out
+                        :f (fn [v result]
+                             (sp/>! result (if (= :to-false v) false v))
+                             (sp/close result)))
+           (t/is (= expected
+                    [(deref (sp/take out) 2000 ::timeout)
+                     (deref (sp/take out) 2000 ::timeout)]))
+           (t/is (nil? (deref (sp/take out) 2000 ::timeout)))
+           (finally
+             (sp/close in)
+             (sp/close out)))))))
+
+#?(:clj
+   (t/deftest merge-stops-after-destination-rejects-a-value
+     (let [task (promise)
+           executor
+           (reify pt/IExecutor
+             (-exec! [_ f] (f))
+             (-submit! [_ f]
+               (deliver task f)
+               (p/deferred)))
+
+           src
+           (sp/chan :buf 2)
+
+           out
+           (binding [sp/*executor* executor]
+             (sp/merge [src]))]
+       (sp/offer src :first)
+       (sp/offer src :second)
+       (sp/close src)
+       (sp/close out)
+       ((deref task 2000 (constantly ::timeout)))
+       (t/is (= :second (sp/poll src))))))
 
 #?(:clj
    (t/deftest merge-propagates-source-error

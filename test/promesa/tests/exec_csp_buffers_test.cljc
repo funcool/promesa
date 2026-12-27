@@ -97,3 +97,15 @@
     (t/is (= 2 (mlist/size o)))
     ))
 
+(t/deftest once-buffer-holds-first-value-until-close
+  (let [buf (buffers/once)]
+    (t/is (nil? (pt/-poll buf)))
+    (t/is (true? (pt/-offer buf false)))
+    (t/is (not (pt/-offer buf :ignored)))
+    (t/is (false? (pt/-poll buf)))
+    (t/is (false? (pt/-poll buf)))
+    (pt/-close buf)
+    (t/is (pt/-closed? buf))
+    (t/is (zero? (pt/-size buf)))
+    (t/is (nil? (pt/-poll buf)))))
+

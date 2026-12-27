@@ -111,17 +111,17 @@
   #?(:clj (Object.)
      :cljs (js/Symbol "sem")))
 
-(deftype OnceBuffer [^:unsynchronized-mutable ^Object value
-                     ^:unsynchronized-mutable ^Boolean closed]
+(deftype OnceBuffer [^:mutable ^:unsynchronized-mutable value
+                     ^:mutable ^:unsynchronized-mutable closed]
   pt/IBuffer
   (-full? [_] false)
-  (-poll [this]
-    (when-not closed
+  (-poll [_]
+    (when (and (not closed) (not (identical? value no-val)))
       value))
 
-  (-offer [this o]
-    (when (identical? value no-val)
-      (set value o)
+  (-offer [_ o]
+    (when (and (not closed) (identical? value no-val))
+      (set! value o)
       true))
 
   (-size [_]
@@ -131,8 +131,10 @@
       1))
 
   pt/ICloseable
-  (-closed? [this] closed)
-  (-close [this] (compare-and-set! closed false true)))
+  (-closed? [_] closed)
+  (-close [_]
+    (set! closed true)
+    (set! value no-val)))
 
 (defn once
   "Creates a promise like buffer that holds a single value and only

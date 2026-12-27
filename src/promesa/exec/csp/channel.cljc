@@ -15,6 +15,9 @@
 
 #?(:clj (set! *warn-on-reflection* true))
 
+(defprotocol ISelectionHandler
+  (-selection-id [handler]))
+
 (defn volatile->handler
   {:no-doc true}
   [vo]
@@ -84,51 +87,70 @@
     (handler-fn rval)
     true))
 
-(defn- lookup-take-transfer
-  "On unbuffered channels when take operation is requested, this
-  function searches an active and valid put candidate that will match
-  the take operation."
-  [puts handler]
-  (letfn [(validate [[putter val]]
-            (try
-              (pt/-lock putter)
-              (when (pt/-active? putter)
-                [(pt/-commit putter) val])
-              (finally
-                (pt/-unlock putter))))]
+(defn- dispatch
+  "Deliver a committed operation even if the callback executor refuses it."
+  [executor f]
+  (let [pending (atom true)
+        task
+        (px/wrap-bindings
+         (fn []
+           (when (compare-and-set! pending true false)
+             (f))))]
     (try
-      (pt/-lock handler)
-      (when (pt/-active? handler)
-        (loop []
-          (when-let [match (mlist/remove-first puts)]
-            (if-let [match (validate match)]
-              (conj match (pt/-commit handler))
-              (recur)))))
-      (finally
-        (pt/-unlock handler)))))
+      (pt/-exec! executor task)
+      (catch #?(:clj Throwable :cljs :default) _
+        (task)))))
 
-(defn- lookup-put-transfer
-  "On unbuffered channels when put operation is requested, this
-  function searches an active and valid take candidate that will match
-  the put operation."
-  [takes handler]
-  (letfn [(validate [taker]
-            (try
-              (pt/-lock taker)
-              (when (pt/-active? taker)
-                [(pt/-commit taker)])
-              (finally
-                (pt/-unlock taker))))]
+(defn- selection-id
+  [handler]
+  (when (satisfies? ISelectionHandler handler)
+    (-selection-id handler)))
+
+(defn- commit-transfer
+  [handler candidate handler-id candidate-id]
+  ;; Selections can share their handlers' locks across channels. Acquire
+  ;; those locks in the same order even when the roles are reversed.
+  (let [[first-lock second-lock]
+        (if (and handler-id candidate-id (> handler-id candidate-id))
+          [candidate handler]
+          [handler candidate])]
+    (pt/-lock first-lock)
     (try
-      (pt/-lock handler)
-      (when (pt/-active? handler)
-        (loop []
-          (when-let [match (mlist/remove-first takes)]
-            (if-let [match (validate match)]
-              (conj match (pt/-commit handler))
-              (recur)))))
+      (pt/-lock second-lock)
+      (try
+        (cond
+          (not (pt/-active? handler)) ::inactive
+          (pt/-active? candidate) [(pt/-commit candidate) (pt/-commit handler)])
+        (finally
+          (pt/-unlock second-lock)))
       (finally
-        (pt/-unlock handler)))))
+        (pt/-unlock first-lock)))))
+
+(defn- lookup-transfer
+  [queue handler get-handler]
+  (let [handler-id (selection-id handler)]
+    (loop [skipped ()]
+      (let [[match skipped]
+            (if-let [entry (when (pt/-active? handler)
+                             (mlist/remove-first queue))]
+              (let [candidate    (get-handler entry)
+                    candidate-id (selection-id candidate)]
+                (if (and handler-id (= handler-id candidate-id))
+                  ;; Keep sibling alternatives available to external operations.
+                  [::retry (conj skipped entry)]
+                  (let [result
+                        (commit-transfer handler candidate handler-id candidate-id)]
+                    (case result
+                      ::inactive [nil (conj skipped entry)]
+                      nil [::retry skipped]
+                      [(conj result entry) skipped]))))
+              [nil skipped])]
+        (if (= ::retry match)
+          (recur skipped)
+          (do
+            (doseq [entry skipped]
+              (mlist/add-first queue entry))
+            match))))))
 
 (defn- process-pending-puts
   "This is the loop that processes the pending puts after a succesfull
@@ -138,13 +160,11 @@
     (if (or (pt/-full? buf) done?)
       done?
       (if-let [[putter val] (mlist/remove-first puts)]
-        (do
-          (if-let [put-fn (commit putter)]
-            (let [done? (reduced? (add-fn this buf val))]
-              (px/exec executor (partial put-fn true))
-              (recur done?))
-            (recur done?)))
-
+        (if-let [put-fn (commit putter)]
+          (let [done? (reduced? (add-fn this buf val))]
+            (dispatch executor (partial put-fn true))
+            (recur done?))
+          (recur done?))
         done?))))
 
 (defn- abort
@@ -153,7 +173,7 @@
   (loop []
     (when-let [[putter] (mlist/remove-first puts)]
       (when-let [put-fn (commit putter)]
-        (px/exec executor (partial put-fn false)))
+        (dispatch executor (partial put-fn false)))
       (recur))))
 
 (defn- process-pending-takes
@@ -164,7 +184,7 @@
     (when (pos? (pt/-size buf))
       (when-let [taker (mlist/remove-first takes)]
         (when-let [take-fn (commit taker)]
-          (px/exec executor (partial take-fn (pt/-poll buf))))
+          (dispatch executor (partial take-fn (pt/-poll buf))))
         (recur)))))
 
 (defn- process-take-handler
@@ -227,12 +247,23 @@
      d)))
 
 #?(:clj
+   (defn join-operation
+     {:no-doc true}
+     [op]
+     (try
+       (p/join op)
+       (catch InterruptedException cause
+         (p/cancel op)
+         (throw cause)))))
+
+#?(:clj
    (defn chan->seq
      "Creates a seq that traverses channel until it is closed."
      [ch]
      (lazy-seq
-      (when-let [val (pt/-join (take ch))]
-        (cons val (chan->seq ch))))))
+       (let [val (join-operation (take ch))]
+         (when (some? val)
+           (cons val (chan->seq ch)))))))
 
 (defn- retain-active
   [queue get-handler]
@@ -241,10 +272,16 @@
       (when (pt/-active? (get-handler entry))
         (mlist/add-last queue entry)))))
 
-(deftype Channel [^:mutable ^:unsynchronized-mutable takes
-                  puts
-                  ^:mutable ^:unsynchronized-mutable error
-                  buf closed lock executor add-fn mdata]
+(defn- finish-buffer
+  [ch buf add-fn completion]
+  (when (and buf (= :pending @completion))
+    (vreset! completion :running)
+    (try
+      (add-fn ch buf)
+      (finally
+        (vreset! completion :done)))))
+
+(deftype Channel [takes puts error buf closed completion lock executor add-fn mdata]
 
   pt/ILock
   (-lock [_]
@@ -255,14 +292,14 @@
   #?@(:bb []
       :cljs
       [cljs.core/IWithMeta
-       (-with-meta [_ mdata] (Channel. takes puts error buf closed lock executor add-fn mdata))
+       (-with-meta [_ mdata] (Channel. takes puts error buf closed completion lock executor add-fn mdata))
        cljs.core/IMeta
        (-meta [_] mdata)]
 
       :clj
       [clojure.lang.IObj
        (meta [_] mdata)
-       (withMeta [_ mdata] (Channel. takes puts error buf closed lock executor add-fn mdata))])
+       (withMeta [_ mdata] (Channel. takes puts error buf closed completion lock executor add-fn mdata))])
 
   #?@(:bb []
       :clj
@@ -271,12 +308,7 @@
 
   pt/IChannelInternal
   (-cleanup [_]
-    (loop [result (mlist/create)]
-      (if-let [taker (mlist/remove-first takes)]
-        (if (pt/-active? taker)
-          (recur (mlist/add-last result taker))
-          (recur result))
-        (set! takes result)))
+    (retain-active takes identity)
     (retain-active puts first))
 
   pt/IWriteChannel
@@ -297,17 +329,16 @@
                 (process-put-handler puts handler val))
               nil)
 
-            (do
-              (when (commit-and-run handler true)
-                (when (reduced? (add-fn this buf val))
-                  (pt/-close this))
-                (process-pending-takes executor takes buf)
-                nil)))
+            (when (commit-and-run handler true)
+              (when (reduced? (add-fn this buf val))
+                (pt/-close this))
+              (process-pending-takes executor takes buf)
+              nil))
 
-          (if-let [[take-fn put-fn] (lookup-put-transfer takes handler)]
+          (if-let [[take-fn put-fn] (lookup-transfer takes handler identity)]
             (do
               (put-fn true)
-              (px/exec executor (partial take-fn val))
+              (dispatch executor (partial take-fn val))
               nil)
             (when (pt/-active? handler)
               (process-put-handler puts handler val)))))
@@ -321,35 +352,34 @@
       (pt/-lock this)
       (pt/-cleanup this)
 
-      (if (and (not (nil? buf)) (pos? (pt/-size buf)))
+      (when (and @closed buf (zero? (pt/-size buf)) (mlist/empty? puts))
+        (finish-buffer this buf add-fn completion))
+
+      (if (and buf (pos? (pt/-size buf)))
         (when-let [take-fn (commit handler)]
           (let [val (pt/-poll buf)]
             (take-fn val nil))
 
-          ;; Proces pending puts
           (let [done? (process-pending-puts this executor puts add-fn buf)]
-            (if done?
-              (do
-                (when (pos? (mlist/size puts))
-                  (abort executor puts))
-                (pt/-close this))
-
-              (when (and @closed (zero? (mlist/size puts)))
-                (add-fn this buf)))
-
+            (when done?
+              (abort executor puts)
+              (when-not @closed
+                (pt/-close this)))
+            (when (and @closed (mlist/empty? puts))
+              (finish-buffer this buf add-fn completion))
             nil))
 
-        (if-let [[put-fn val take-fn] (lookup-take-transfer puts handler)]
+        (if-let [[put-fn take-fn [_ val]] (lookup-transfer puts handler first)]
           (do
             (take-fn val)
-            (px/exec executor (partial put-fn true))
+            (dispatch executor (partial put-fn true))
             nil)
 
           (if @closed
             (when-let [take-fn (commit handler)]
-              (if-let [val (some-> buf pt/-poll)]
+              (if-some [val (some-> buf pt/-poll)]
                 (take-fn val nil)
-                (take-fn nil error)))
+                (take-fn nil @error)))
 
             (when (pt/-active? handler)
               (process-take-handler takes handler)))))
@@ -358,39 +388,36 @@
         (pt/-unlock this))))
 
   pt/ICloseable
-  (-closed? [this] @closed)
+  (-closed? [_] @closed)
 
   (-close [this] (pt/-close this nil))
   (-close [this cause]
     (pt/-lock this)
     (try
-      (when (compare-and-set! closed false true)
-        ;; assign a new cause, only if the `error` field is not set
-        (when (and cause (not error))
-          (set! error cause))
-
-
-        (when (mlist/empty? puts)
-          ;; flush transducer if we have buf and no pending puts
-          (some->> buf (add-fn this)))
-
-        ;; If we have pending takes, this also means we have no
-        ;; pending puts
-        (when (pos? (mlist/size takes))
+      (if (compare-and-set! closed false true)
+        (try
+          (vreset! error cause)
+          (when (mlist/empty? puts)
+            (finish-buffer this buf add-fn completion))
           (loop []
             (when-let [taker (mlist/remove-first takes)]
               (when-let [take-fn (commit taker)]
-                (if-let [val (some-> buf pt/-poll)]
-                  (px/exec executor #(take-fn val nil))
-                  (px/exec executor #(take-fn nil error))))
-              (recur)))))
+                (if-some [val (some-> buf pt/-poll)]
+                  (dispatch executor #(take-fn val nil))
+                  (let [cause @error]
+                    (dispatch executor #(take-fn nil cause)))))
+              (recur)))
+          (finally
+            (some-> buf pt/-close)))
+        ;; A transducer can fail while completing an otherwise normal close.
+        (when (and (some? cause) (nil? @error) (= :running @completion))
+          (vreset! error cause)))
 
       (finally
-        (some-> buf pt/-close)
         (pt/-unlock this))))
 
   pt/IChannelCause
-  (-cause [_] error))
+  (-cause [_] @error))
 
 (defn- add-fn
   ([b] b)
@@ -468,9 +495,10 @@
         ]
     (Channel. (mlist/create)
               (mlist/create)
-              nil
+              (volatile! nil)
               buf
               (atom false)
+              (volatile! :pending)
               (util/mutex)
               exc
               add-fn

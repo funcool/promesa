@@ -64,31 +64,30 @@
 (declare close)
 (declare chan)
 
-(defmacro go-chan
-  "A convencience go macro version that returns a channel instead of a
-  promise instance, has the same semantics as `go` macro."
-  [& body]
+(defn- emit-thread-channel
+  [executor body]
   `(let [c# (chan :buf 1)
          f# (px/wrap-bindings (^{:once true} fn* [] ~@body))]
-     (->> (p/thread-call *executor* f#)
+     (->> (p/thread-call ~executor f#)
           (p/fnly (fn [v# e#]
                     (if e#
                       (close c# e#)
-                      (offer c# v#)))))
+                      (do
+                        (when (some? v#)
+                          (offer c# v#))
+                        (close c#))))))
      c#))
 
-(defmacro thread-chan
-  "A convencience thread macro version that returns a channel instead of
-  a promise instance."
+(defmacro go-chan
+  "Like `go`, but returns a channel instead of a promise. The channel closes
+  after delivering the single non-nil result, or closes with the failure."
   [& body]
-  `(let [c# (chan :buf 1)
-         f# (px/wrap-bindings (^{:once true} fn* [] ~@body))]
-     (->> (p/thread-call :thread f#)
-          (p/fnly (fn [v# e#]
-                    (if e#
-                      (close c# e#)
-                      (offer c# v#)))))
-     c#))
+  (emit-thread-channel `*executor* body))
+
+(defmacro thread-chan
+  "Like `go-chan`, but runs the body on `:thread`."
+  [& body]
+  (emit-thread-channel :thread body))
 
 (defn chan
   "Creates a new channel instance, it optionally accepts buffer,
@@ -136,23 +135,24 @@
 
 #?(:clj
    (defn put!
-     "A blocking version of `put`."
+     "A blocking version of `put`. If the wait is interrupted, withdraw the
+     operation unless it has already committed."
      ([port val]
-      (p/join (put port val)))
+      (channel/join-operation (put port val)))
      ([port val timeout-duration]
-      (p/join (put port val timeout-duration nil)))
+      (put! port val timeout-duration nil))
      ([port val timeout-duration timeout-value]
-      (p/join (put port val timeout-duration timeout-value)))))
+      (channel/join-operation (put port val timeout-duration timeout-value)))))
 
 #?(:clj
    (defn >!
      "A convenience alias for `put!`."
      ([port val]
-      (p/join (put port val)))
+      (put! port val))
      ([port val timeout-duration]
-      (p/join (put port val timeout-duration nil)))
+      (put! port val timeout-duration))
      ([port val timeout-duration timeout-value]
-      (p/join (put port val timeout-duration timeout-value)))))
+      (put! port val timeout-duration timeout-value))))
 
 (defn take
   "Schedules a take operation on the channel. Returns a promise instance
@@ -172,23 +172,24 @@
 
 #?(:clj
    (defn take!
-     "Blocking version of `take`."
+     "Blocking version of `take`. If the wait is interrupted, withdraw the
+     operation unless it has already committed."
      ([port]
-      (p/join (take port)))
+      (channel/join-operation (take port)))
      ([port timeout-duration]
-      (p/join (take port timeout-duration nil)))
+      (take! port timeout-duration nil))
      ([port timeout-duration timeout-value]
-      (p/join (take port timeout-duration timeout-value)))))
+      (channel/join-operation (take port timeout-duration timeout-value)))))
 
 #?(:clj
    (defn <!
      "A convenience alias for `take!`."
      ([port]
-      (p/join (take port)))
+      (take! port))
      ([port timeout-duration]
-      (p/join (take port timeout-duration nil)))
+      (take! port timeout-duration))
      ([port timeout-duration timeout-value]
-      (p/join (take port timeout-duration timeout-value)))))
+      (take! port timeout-duration timeout-value))))
 
 #?(:clj
    (defn- join-cause
@@ -235,16 +236,25 @@
                                    (if ex {:error ex} {:result v}))))]
            (try
              (.get ^CompletableFuture result)
+             (catch InterruptedException cause
+               (p/cancel (:promise stage))
+               {:error cause})
              (catch Throwable cause
                {:error cause})))))))
+
+(defonce ^:private selection-counter (atom 0))
 
 (defn- alts*-internal
   [ports {:keys [priority]} failure]
   (let [ret     (p/deferred)
         lock    (channel/promise->handler ret)
+        id      (swap! selection-counter inc)
         ports   (if priority ports (shuffle ports))
         handler (fn [port]
                   (reify
+                    channel/ISelectionHandler
+                    (-selection-id [_] id)
+
                     pt/ILock
                     (-lock [_] (pt/-lock lock))
                     (-unlock [_] (pt/-unlock lock))
@@ -264,12 +274,13 @@
                                  (f nil cause))
                              (f [val port] nil))))))))]
     (loop [ports (seq ports)]
-      (when-let [port (first ports)]
-        (if (vector? port)
-          (let [[port val] port]
-            (pt/-put port val (handler port)))
-          (pt/-take port (handler port)))
-        (recur (rest ports))))
+      (when (pt/-active? lock)
+        (when-let [port (first ports)]
+          (if (vector? port)
+            (let [[port val] port]
+              (pt/-put port val (handler port)))
+            (pt/-take port (handler port)))
+          (recur (rest ports)))))
     ret))
 
 (defn- alts*
@@ -280,10 +291,10 @@
   "Completes at most one of several operations on channel. Receives a
   vector of operations and optional keyword options.
 
-  A channel operation is defined as a vector of 2 elements for take,
-  and 3 elements for put. Unless the :priority option is true and if
-  more than one channel operation is ready, a non-deterministic choice
-  will be made.
+  Supply a channel for a take, or a vector `[channel value]` for a put.
+  A put and take in the same selection cannot match each other. When
+  more than one operation is ready, `:priority true` chooses the first
+  ready operation in input order; otherwise the order is randomized.
 
   Returns a promise instance that will be resolved when a single
   operation is ready to a vector [val channel] where val is return
@@ -294,9 +305,10 @@
 
 #?(:clj
    (defn alts!
-     "A blocking variant of `alts`."
+     "A blocking variant of `alts`. If the wait is interrupted, withdraw
+     the selection unless an operation has already committed."
      [ports & {:as opts}]
-     (p/join (alts* ports opts))))
+     (channel/join-operation (alts* ports opts))))
 
 (defn close
   "Close the channel."
@@ -363,7 +375,7 @@
   (buffers/fixed n))
 
 (defn once-buffer
-  "Create a once buffer instance."
+  "Create a buffer that retains its first value for repeated reads until closed."
   []
   (buffers/once))
 
@@ -855,7 +867,8 @@
   unbuffered by default, or opts can be supplied for channel creation.
   The channel will close after all the source channels have closed,
   or as soon as it observes a read error from a source channel,
-  propagating that error as its own close cause."
+  propagating that error as its own close cause. Stops consuming the
+  sources if a put to the returned channel reports that it is closed."
   [chs & {:as opts}]
   (let [out (chan opts)]
     (go-loop [cs (vec chs)]
@@ -866,9 +879,10 @@
                           (if (nil? v)
                             {:next (filterv #(not= c %) cs)}
                             (let [res (blocking-put-result out v)]
-                              (if (:error res)
-                                res
-                                {:next cs}))))
+                              (cond
+                                (:error res) res
+                                (:result res) {:next cs}
+                                :else {:done true}))))
                         {:done true})
                       (catch Throwable cause
                         {:error (or (:cause @failure) (join-cause cause))}))]

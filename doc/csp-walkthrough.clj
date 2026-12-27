@@ -93,14 +93,14 @@
 ;; promise)
 
 ;; Lets combine inputs on either of two channels; `alts!` takes a set of operations to perform -
-;; either a channel to take from or a [channel value] to put and returns the value (nil for put) and
-;; channel that succeeded:
+;; either a channel to take from or a [channel value] to put. It returns the operation result
+;; (a boolean for put) and the selected channel:
 
 (let [c1 (sp/chan)
       c2 (sp/chan)]
   (sp/go-loop []
     (let [[v ch] (sp/alts! [c1 c2])]
-      (when v
+      (when (some? v)
         (println "Read" v "from" ch)
         (recur))))
 
