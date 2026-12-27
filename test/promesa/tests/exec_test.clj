@@ -14,6 +14,7 @@
    java.util.concurrent.ExecutionException
    java.util.concurrent.Executor
    java.util.concurrent.ExecutorService
+   java.util.concurrent.FutureTask
    java.util.concurrent.RejectedExecutionException
    java.util.concurrent.ThreadFactory
    java.util.concurrent.atomic.AtomicReference))
@@ -48,6 +49,22 @@
           (finally
             (Thread/interrupted)))]
     (t/is (= [true false false] observed))))
+
+(t/deftest future-task-defers-the-function-until-run
+  (let [calls (atom 0)
+        task  (px/future-task #(swap! calls inc))]
+    (t/is (zero? @calls))
+    (.run ^FutureTask task)
+    (.run ^FutureTask task)
+    (t/is (= 1 @calls (.get ^FutureTask task)))))
+
+(t/deftest abort-prevents-a-created-future-task-from-running
+  (let [ran  (atom false)
+        task (px/future-task #(reset! ran true))]
+    (p/abort task)
+    (.run ^FutureTask task)
+    (t/is (p/cancelled? task))
+    (t/is (false? @ran))))
 
 (t/deftest exec-fire-and-forget
   (let [called (atom false)

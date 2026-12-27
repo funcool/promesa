@@ -137,6 +137,10 @@ Since v9.0.x there are new factories that uses the JDK>=19 preview API:
 
 ## Helpers
 
+### `future-task`
+
+On the JVM, `px/future-task` creates a Java `FutureTask` from a zero-argument function. It neither starts the task nor captures dynamic bindings. Use it when you need the native task before you dispatch it, for example to cancel it through `p/abort` and observe when a separate wrapper returns from running it. Cancellation does not prove that the function has stopped.
+
 ### Thread interrupt status
 
 On the JVM, `px/interrupted?` reads a thread's interrupt status without clearing it. With no argument or `:current`, it checks the current thread. Use `px/clear-interrupt` to clear the current thread's status and get its previous value. Before 12.4.1, calling `px/interrupted?` without an argument also cleared the status; replace those calls with `px/clear-interrupt` if they relied on that effect.

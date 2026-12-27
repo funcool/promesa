@@ -651,6 +651,13 @@
                        (apply forkjoin-executor params)))))
 
 #?(:clj
+   (defn future-task
+     "Create a Java FutureTask for a zero-argument function without starting it.
+  The caller owns execution and dynamic binding conveyance."
+     ^FutureTask [f]
+     (FutureTask. ^Callable (pu/->Callable f))))
+
+#?(:clj
    (defn execute-future-task
      "Submit a `FutureTask` to the executor. Submission failures (for
   example a shut down executor) are reported as `ExecutionException`,
@@ -747,7 +754,7 @@
      (-submit! [this f]
        #?(:bb (CompletableFuture/supplyAsync ^Supplier (pu/->Supplier f) ^Executor this)
           :clj
-          (let [task     (FutureTask. ^Callable (pu/->Callable #(task-outcome f)))
+          (let [task     (future-task #(task-outcome f))
                 task-ref (AtomicReference. task)
                 result   (task-promise task-ref)]
             ;; Like supplyAsync, runAsync applies the JDK's executor selection.
@@ -768,7 +775,7 @@
      pt/IInvoke
      (-invoke
        ([this f]
-        (let [task (FutureTask. ^Callable (pu/->Callable (wrap-bindings f)))]
+        (let [task (future-task (wrap-bindings f))]
           (execute-future-task this task)
           (try
             (.get task)
@@ -784,7 +791,7 @@
                 (long ms-or-duration))
 
               task
-              (FutureTask. ^Callable (pu/->Callable (wrap-bindings f)))]
+              (future-task (wrap-bindings f))]
 
           (execute-future-task this task)
 

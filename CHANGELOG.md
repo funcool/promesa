@@ -3,6 +3,7 @@
 ## Version 12.4.1
 
 - On the JVM, `px/interrupted?` no longer clears the current thread's interrupt status when called without arguments. Use `px/clear-interrupt` to clear the status and get its previous value.
+- Add `px/future-task` to construct a Java `FutureTask` without starting it.
 
 ## Version 12.4.0
 
